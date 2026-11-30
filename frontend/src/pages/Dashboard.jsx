@@ -1,11 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { listProjects, deleteProject, fileUrl } from "@/lib/api";
 import { toast } from "sonner";
-import { Plus, Film, Loader2, Trash2, Music, AlertCircle, Ban } from "lucide-react";
-
-const DASHBOARD_HERO =
-  "https://static.prod-images.emergentagent.com/jobs/b1634619-17f6-41f0-9331-7b878bd81c04/images/7c013a93c3b29452c958b7151667b8c5fff46ccab1f9d68347a33cf520e6e901.png";
+import { Plus, Film, Loader2, Trash2, Music, AlertCircle, Ban, Search } from "lucide-react";
 
 function statusMeta(s) {
   const map = {
@@ -20,16 +17,24 @@ function statusMeta(s) {
   return map[s] || { label: s, color: "text-zinc-400" };
 }
 
+function fmtDur(sec) {
+  if (!sec || !isFinite(sec)) return null;
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
 export default function Dashboard() {
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [query, setQuery] = useState("");
   const navigate = useNavigate();
 
   const refresh = async () => {
     try {
       const data = await listProjects();
       setProjects(data);
-    } catch (e) {
+    } catch {
       toast.error("Failed to load projects");
     } finally {
       setLoading(false);
@@ -38,9 +43,34 @@ export default function Dashboard() {
 
   useEffect(() => {
     refresh();
-    const interval = setInterval(refresh, 3500);
-    return () => clearInterval(interval);
   }, []);
+
+  // Smart polling: only poll while at least one project is actively processing
+  const hasActive = useMemo(
+    () =>
+      projects.some(
+        (p) =>
+          ["created", "transcribing", "generating_images", "rendering"].includes(p.status) ||
+          p.teaser_status === "generating",
+      ),
+    [projects],
+  );
+
+  useEffect(() => {
+    if (!hasActive) return;
+    const interval = setInterval(refresh, 4000);
+    return () => clearInterval(interval);
+  }, [hasActive]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return projects;
+    return projects.filter(
+      (p) =>
+        (p.name || "").toLowerCase().includes(q) ||
+        (p.style || "").toLowerCase().includes(q),
+    );
+  }, [projects, query]);
 
   const handleDelete = async (id, e) => {
     e.stopPropagation();
@@ -57,20 +87,21 @@ export default function Dashboard() {
 
   return (
     <div className="max-w-[1400px] mx-auto px-6 md:px-10 py-10">
-      {/* Hero */}
+      {/* Studio CSS Hero (zero third-party image dependencies) */}
       <section
         data-testid="dashboard-hero"
-        className="relative overflow-hidden rounded-md border border-zinc-800 mb-12"
-        style={{ height: 300 }}
+        className="relative overflow-hidden rounded-md border border-zinc-800 mb-12 bg-[#0d0d0d]"
+        style={{ height: 290 }}
       >
-        <img
-          src={DASHBOARD_HERO}
-          alt=""
-          className="absolute inset-0 w-full h-full object-cover opacity-50"
+        <div
+          className="absolute inset-0 pointer-events-none"
+          style={{
+            background:
+              "radial-gradient(circle at 80% 30%, rgba(245, 158, 11, 0.20), transparent 52%), radial-gradient(circle at 20% 80%, rgba(245, 158, 11, 0.08), transparent 45%), linear-gradient(120deg, #09090b 0%, #141416 60%, #1c1408 100%)",
+          }}
         />
-        <div className="absolute inset-0 bg-gradient-to-r from-black via-black/70 to-transparent" />
         <div className="relative h-full flex flex-col justify-center px-8 md:px-14 max-w-2xl">
-          <span className="label-tracking text-amber-500 mb-3">SonicVision</span>
+          <span className="label-tracking text-amber-500 mb-3">SonicVision AI</span>
           <h1
             className="text-4xl sm:text-5xl font-light tracking-tight mb-3 text-zinc-50"
             style={{ fontFamily: "Outfit" }}
@@ -78,10 +109,11 @@ export default function Dashboard() {
             Turn songs into cinematic music videos.
           </h1>
           <p className="text-sm text-zinc-400 mb-6 max-w-md leading-relaxed">
-            Drop an audio file. We transcribe every lyric, paint a scene for each phrase,
-            then render a Ken-Burns music video — perfectly timed.
+            Upload audio or paste a link. We align every word, direct unique artwork per lyric,
+            and render natively with FFmpeg — zero drift.
           </p>
           <button
+            type="button"
             onClick={() => navigate("/new")}
             data-testid="hero-new-project-btn"
             className="self-start inline-flex items-center gap-2 px-5 py-3 rounded bg-amber-500 hover:bg-amber-400 text-black font-medium transition-colors"
@@ -92,11 +124,26 @@ export default function Dashboard() {
       </section>
 
       {/* Projects */}
-      <div className="flex items-baseline justify-between mb-6">
-        <h2 className="text-2xl font-normal tracking-tight" style={{ fontFamily: "Outfit" }}>
-          Your projects
-        </h2>
-        <span className="label-tracking">{projects.length} total</span>
+      <div className="flex items-center justify-between mb-6 gap-4 flex-wrap">
+        <div className="flex items-baseline gap-3">
+          <h2 className="text-2xl font-normal tracking-tight" style={{ fontFamily: "Outfit" }}>
+            Your projects
+          </h2>
+          <span className="label-tracking">{projects.length} total</span>
+        </div>
+
+        {projects.length > 3 && (
+          <div className="relative w-full sm:w-64">
+            <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search projects..."
+              className="w-full bg-[#141414] border border-zinc-800 focus:border-amber-500 outline-none rounded pl-8 pr-3 py-1.5 text-xs text-zinc-200 transition-colors"
+            />
+          </div>
+        )}
       </div>
 
       {loading ? (
@@ -120,11 +167,12 @@ export default function Dashboard() {
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-          {projects.map((p) => {
+          {filtered.map((p) => {
             const meta = statusMeta(p.status);
             const firstSceneImg = p.scenes?.find((s) => s.image_filename)?.image_filename;
             const thumb = firstSceneImg ? fileUrl(p.id, firstSceneImg) : null;
             const isVertical = p.aspect_ratio === "9:16";
+            const durLabel = fmtDur(p.audio_duration);
             return (
               <Link
                 key={p.id}
@@ -157,10 +205,15 @@ export default function Dashboard() {
                         />
                       </div>
                     )}
-                  <div className="absolute top-2 left-2">
-                    <span className="text-[10px] px-2 py-0.5 rounded bg-black/70 border border-zinc-700 text-zinc-300 font-mono tabular-nums">
+                  <div className="absolute top-2 left-2 flex items-center gap-1.5">
+                    <span className="text-[10px] px-2 py-0.5 rounded bg-black/75 border border-zinc-700 text-zinc-300 font-mono tabular-nums">
                       {p.aspect_ratio} · {p.resolution || "720p"}
                     </span>
+                    {durLabel && (
+                      <span className="text-[10px] px-2 py-0.5 rounded bg-black/75 border border-zinc-700 text-zinc-300 font-mono tabular-nums">
+                        {durLabel}
+                      </span>
+                    )}
                   </div>
                 </div>
                 <div className="p-4">
@@ -172,6 +225,7 @@ export default function Dashboard() {
                       {p.name}
                     </h3>
                     <button
+                      type="button"
                       onClick={(e) => handleDelete(p.id, e)}
                       data-testid={`delete-project-${p.id}`}
                       className="p-1 text-zinc-600 hover:text-rose-400 transition-colors"
@@ -194,6 +248,14 @@ export default function Dashboard() {
                     <span className="text-zinc-500 normal-case tracking-normal">
                       {p.scenes?.length || 0} scenes
                     </span>
+                    {p.image_provider && (
+                      <>
+                        <span className="text-zinc-600">·</span>
+                        <span className="text-[10px] uppercase font-mono text-zinc-500">
+                          {p.image_provider}
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
               </Link>

@@ -97,10 +97,28 @@ def text_key(text: str) -> str:
     return " ".join(k for k in (norm(t) for t in (text or "").split()) if k)
 
 
+def _pair_units(units: List[List[Dict[str, Any]]]) -> List[List[Dict[str, Any]]]:
+    """Combine consecutive units into pairs when phrase_grouping == 2 and gap <= 2.5s."""
+    paired: List[List[Dict[str, Any]]] = []
+    i = 0
+    while i < len(units):
+        if i + 1 < len(units):
+            u1, u2 = units[i], units[i + 1]
+            gap = u2[0]["start"] - u1[-1]["end"]
+            if gap <= 2.5 and len(u1) + len(u2) <= 22:
+                paired.append(u1 + u2)
+                i += 2
+                continue
+        paired.append(units[i])
+        i += 1
+    return paired
+
+
 def build_sentence_scenes(
     segments: List[Dict[str, Any]],
     duration: float,
     title: str = "",
+    phrase_grouping: int = 1,
 ) -> List[Dict[str, Any]]:
     units: List[List[Dict[str, Any]]] = []
     for seg in segments:
@@ -109,6 +127,8 @@ def build_sentence_scenes(
     units = [u for u in units if u]
     units.sort(key=lambda u: u[0]["start"])
     units = _merge_short(units)
+    if int(phrase_grouping) >= 2 and len(units) > 1:
+        units = _pair_units(units)
     if not units:
         return []
 

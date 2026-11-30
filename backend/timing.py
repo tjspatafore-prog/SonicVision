@@ -36,7 +36,7 @@ MIN_WORD = 0.08  # seconds — shortest a word may be displayed
 
 # ---------- Audio duration ----------
 def probe_duration(audio_path: str) -> float:
-    """Real audio duration in seconds (ffprobe → moviepy fallback). 0.0 if unknown."""
+    """Real audio duration in seconds (ffprobe -> ffmpeg -i fallback). 0.0 if unknown."""
     ffprobe = shutil.which("ffprobe")
     if ffprobe:
         try:
@@ -45,17 +45,25 @@ def probe_duration(audio_path: str) -> float:
                  "-of", "default=noprint_wrappers=1:nokey=1", audio_path],
                 capture_output=True, text=True, timeout=30,
             )
-            return float(out.stdout.strip())
+            val = float(out.stdout.strip())
+            if val > 0:
+                return val
         except Exception:
             pass
     try:
-        from moviepy.editor import AudioFileClip
-        clip = AudioFileClip(audio_path)
-        d = float(clip.duration or 0.0)
-        clip.close()
-        return d
+        from video_engine import get_ffmpeg_bin
+        ffmpeg_bin = get_ffmpeg_bin()
+        res = subprocess.run(
+            [ffmpeg_bin, "-i", audio_path],
+            capture_output=True, text=True, timeout=30,
+        )
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr or "")
+        if m:
+            h, mn, sec = int(m.group(1)), int(m.group(2)), float(m.group(3))
+            return h * 3600 + mn * 60 + sec
     except Exception:
-        return 0.0
+        pass
+    return 0.0
 
 
 # ---------- Normalisation ----------

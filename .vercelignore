@@ -1,0 +1,13 @@
+backend/venv
+backend/storage
+backend/.env
+backend/*.log
+frontend/node_modules
+frontend/dist
+frontend/.env
+tests
+test_reports
+memory
+.git
+*.pyc
+__pycache__

@@ -1,16 +1,38 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import WaveSurfer from "wavesurfer.js";
 import RegionsPlugin from "wavesurfer.js/dist/plugins/regions.esm.js";
 import { Play, Pause } from "lucide-react";
 
-export default function Waveform({ audioUrl, scenes, onSceneJump, onSceneStartChange, onTimeUpdate }) {
+const Waveform = forwardRef(function Waveform(
+  { audioUrl, scenes, onSceneJump, onSceneStartChange, onTimeUpdate, onPlayStart },
+  ref,
+) {
   const containerRef = useRef(null);
   const wsRef = useRef(null);
   const regionsRef = useRef(null);
+  const onTimeUpdateRef = useRef(onTimeUpdate);
+  const onPlayStartRef = useRef(onPlayStart);
+  onTimeUpdateRef.current = onTimeUpdate;
+  onPlayStartRef.current = onPlayStart;
+
   const [ready, setReady] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [totalTime, setTotalTime] = useState(0);
+
+  useImperativeHandle(ref, () => ({
+    seekTo(sec) {
+      if (wsRef.current && ready) {
+        wsRef.current.setTime(Math.max(0, sec));
+        setCurrentTime(sec);
+      }
+    },
+    pause() {
+      if (wsRef.current && wsRef.current.isPlaying()) {
+        wsRef.current.pause();
+      }
+    },
+  }), [ready]);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -39,14 +61,17 @@ export default function Waveform({ audioUrl, scenes, onSceneJump, onSceneStartCh
     ws.on("audioprocess", () => {
       const t = ws.getCurrentTime();
       setCurrentTime(t);
-      onTimeUpdate?.(t);
+      onTimeUpdateRef.current?.(t);
     });
     ws.on("seeking", () => {
       const t = ws.getCurrentTime();
       setCurrentTime(t);
-      onTimeUpdate?.(t);
+      onTimeUpdateRef.current?.(t);
     });
-    ws.on("play", () => setPlaying(true));
+    ws.on("play", () => {
+      setPlaying(true);
+      onPlayStartRef.current?.();
+    });
     ws.on("pause", () => setPlaying(false));
     ws.on("finish", () => setPlaying(false));
 
@@ -54,8 +79,6 @@ export default function Waveform({ audioUrl, scenes, onSceneJump, onSceneStartCh
       try {
         ws.destroy();
       } catch (err) {
-        // WaveSurfer can throw during teardown if the audio is still decoding;
-        // this is benign on unmount, so we swallow it but keep a debug log.
         if (typeof console !== "undefined" && console.debug) {
           console.debug("[Waveform] destroy ignored:", err?.message);
         }
@@ -85,7 +108,8 @@ export default function Waveform({ audioUrl, scenes, onSceneJump, onSceneStartCh
       });
       r.on("click", () => {
         wsRef.current?.setTime(s.start);
-        onSceneJump?.(i);
+        onTimeUpdateRef.current?.(s.start);
+        onSceneJump?.(i, s.start);
       });
       r.on("update-end", () => {
         const newStart = r.start;
@@ -111,42 +135,35 @@ export default function Waveform({ audioUrl, scenes, onSceneJump, onSceneStartCh
 
   return (
     <div
-      className="border border-zinc-800 bg-[#141414] rounded-md p-4 space-y-3"
-      data-testid="waveform-panel"
+      data-testid="waveform-box"
+      className="border border-zinc-800 bg-[#141414] rounded-md p-4"
     >
-      <div className="flex items-center gap-3">
-        <button
-          onClick={togglePlay}
-          disabled={!ready}
-          className="w-9 h-9 rounded-full bg-amber-500 text-black flex items-center justify-center hover:bg-amber-400 disabled:opacity-40"
-          data-testid="waveform-play-button"
-          type="button"
-        >
-          {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
-        </button>
-        <div className="flex-1 flex items-center justify-between">
-          <span
-            className="font-mono text-[11px] text-amber-400 tabular-nums"
-            data-testid="waveform-current-time"
+      <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={togglePlay}
+            disabled={!ready}
+            data-testid="waveform-play-btn"
+            className="w-8 h-8 rounded-full bg-amber-500 hover:bg-amber-400 text-black flex items-center justify-center disabled:opacity-40 transition-colors"
+            title={playing ? "Pause audio" : "Play audio"}
           >
-            {fmt(currentTime)}
-          </span>
-          <span className="text-[10px] text-zinc-500 tracking-wider hidden sm:inline">
-            Drag the left edge of a region to nudge a scene start
-          </span>
-          <span
-            className="font-mono text-[11px] text-zinc-500 tabular-nums"
-            data-testid="waveform-total-time"
-          >
-            {fmt(totalTime)}
-          </span>
+            {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+          </button>
+          <div>
+            <span className="label-tracking block">Audio waveform</span>
+            <span className="text-[11px] text-zinc-500">
+              Click a region to jump · drag a boundary to nudge timing
+            </span>
+          </div>
         </div>
+        <span className="text-xs text-zinc-400 font-mono tabular-nums">
+          {fmt(currentTime)} / {fmt(totalTime)}
+        </span>
       </div>
-      <div
-        ref={containerRef}
-        className="rounded overflow-hidden"
-        data-testid="waveform-container"
-      />
+      <div ref={containerRef} className="w-full" />
     </div>
   );
-}
+});
+
+export default Waveform;

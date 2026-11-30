@@ -62,13 +62,13 @@ def models() -> Dict[str, str]:
         "deepgram": _env("DEEPGRAM_MODEL", "nova-3"),
         "whisper": _env("WHISPER_MODEL", "whisper-1"),
         # "Art director" prompt writers
-        "claude_text": resolve_model(_env("CLAUDE_TEXT_MODEL", "claude-3-5-sonnet-latest"), "claude-3-5-sonnet-latest"),
-        "openai_text": resolve_model(_env("OPENAI_TEXT_MODEL", "gpt-4o"), "gpt-4o"),
-        "gemini_text": resolve_model(_env("GEMINI_TEXT_MODEL", "gemini-3.8-flash"), "gemini-2.5-flash"),
-        "grok_text": resolve_model(_env("GROK_TEXT_MODEL", "grok-2-latest"), "grok-2-latest"),
+        "claude_text": resolve_model(_env("CLAUDE_TEXT_MODEL", "claude-sonnet-4-5"), "claude-sonnet-4-5"),
+        "openai_text": resolve_model(_env("OPENAI_TEXT_MODEL", "gpt-4o-mini"), "gpt-4o-mini"),
+        "gemini_text": resolve_model(_env("GEMINI_TEXT_MODEL", "gemini-2.5-flash"), "gemini-2.5-flash"),
+        "grok_text": resolve_model(_env("GROK_TEXT_MODEL", "grok-3-mini"), "grok-3-mini"),
         # Image generators
         "grok_image": resolve_model(_env("GROK_IMAGE_MODEL", "grok-imagine-image"), "grok-imagine-image"),
-        "gemini_image": resolve_model(_env("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image"), "gemini-3.1-flash-image"),
+        "gemini_image": resolve_model(_env("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image"), "gemini-2.5-flash-image"),
         "openai_image": resolve_model(_env("OPENAI_IMAGE_MODEL", "gpt-image-1-mini"), "gpt-image-1-mini"),
     }
 
@@ -409,9 +409,9 @@ async def generate_image(
             )
         except Exception as exc:
             if "404" in str(exc) or "not found" in str(exc).lower():
-                logger.warning("Gemini image model '%s' not found; retrying with gemini-3.1-flash-image", model)
+                logger.warning("Gemini image model '%s' not found; retrying with gemini-2.0-flash-exp-image-generation", model)
                 resp = await gemini_client().aio.models.generate_content(
-                    model="gemini-3.1-flash-image",
+                    model="gemini-2.0-flash-exp-image-generation",
                     contents=[prompt],
                     config=gt.GenerateContentConfig(**cfg_kwargs),
                 )

@@ -351,12 +351,15 @@ async def generate_art_director_prompts(
     style_desc = custom_style if (style == "other" and custom_style) else STYLE_PRESETS.get(style, STYLE_PRESETS["cinematic"])
 
     system_prompt = (
-        "You are an award-winning music video art director. Your job is to create visual prompts "
-        "for an AI image generator (like Midjourney/Grok) for every scene of a music video. "
+        "You are an award-winning music video art director. Your job is to create distinct, high-impact "
+        "visual prompts for an AI image generator for every scene of a music video.\n"
         "CRITICAL RULES:\n"
-        "1. VISUAL CONTINUITY: Establish recurring characters, consistent clothing/palette, and cohesive world aesthetic.\n"
-        "2. NO TEXT: Do not include words, lyrics, watermarks, letters, or subtitles in the prompts.\n"
-        "3. HIGH IMPACT: Focus on lighting, composition, cinematic camera angle, color grading, emotion, and environment.\n"
+        "1. DISTINCT PER-LYRIC SUBJECTS: Every scene MUST depict a visibly different subject, setting detail, "
+        "camera angle (wide aerial, macro close-up, silhouette, over-the-shoulder, Dutch angle, low angle), "
+        "and specific action or metaphor directly driven by that scene's lyric. Never repeat the same composition.\n"
+        "2. PALETTE CONTINUITY (NOT SAMENESS): Use the Visual Concept World ONLY as a shared color palette, "
+        "lighting mood, and stylistic thread — let the lyrics drive what is actually in the frame.\n"
+        "3. NO TEXT: Never include words, lyrics, watermarks, signs with letters, or subtitles in the prompts.\n"
         "4. Respond ONLY with a valid JSON object mapping scene index (integer string) to the final image prompt string."
     )
 
@@ -417,6 +420,14 @@ async def generate_scene_image(
 
     if art_director_prompt and art_director_prompt.strip():
         prompt = art_director_prompt.strip()
+        if variation_idx > 0:
+            variations = [
+                "wide establishing shot, full scene visible",
+                "medium close-up framing, focus on a key symbolic detail",
+                "low angle dramatic perspective, alternate moment of the same scene",
+                "high angle overhead view, different point of view of the scene",
+            ]
+            prompt = f"{prompt} Camera variation {variation_idx + 1}: {variations[variation_idx % len(variations)]}."
     else:
         prompt = _build_image_prompt(
             lyric, style, aspect_ratio, custom_style, variation_idx,

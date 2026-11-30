@@ -11,11 +11,9 @@ from typing import Tuple
 
 import numpy as np
 
-try:
-    import imageio_ffmpeg
-    FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
-except Exception:
-    FFMPEG_BIN = "ffmpeg"
+from video_engine import get_ffmpeg_bin
+
+FFMPEG_BIN = get_ffmpeg_bin()
 
 TEASER_SECONDS = 15.0
 

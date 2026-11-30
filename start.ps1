@@ -7,9 +7,9 @@ Write-Host "=========================================" -ForegroundColor Cyan
 Write-Host "[1/2] Starting Backend (port 8001)..." -ForegroundColor Yellow
 Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$PSScriptRoot\backend'; .\venv\Scripts\uvicorn.exe server:app --reload --port 8001"
 
-# 2. Start Frontend in a separate window
-Write-Host "[2/2] Starting Frontend (port 3000)..." -ForegroundColor Yellow
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$PSScriptRoot\frontend'; yarn start"
+# 2. Start Frontend (Vite) in a separate window
+Write-Host "[2/2] Starting Frontend (Vite, port 3000)..." -ForegroundColor Yellow
+Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$PSScriptRoot\frontend'; npm run dev"
 
 Write-Host ""
-Write-Host "Both servers launched! Your browser will open http://localhost:3000 shortly." -ForegroundColor Green
+Write-Host "Both servers launched! Open http://localhost:3000 in your browser." -ForegroundColor Green

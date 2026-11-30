@@ -1,12 +1,9 @@
 import { Check, Loader2, AlertCircle } from "lucide-react";
 
 const STEPS = [
-  { key: "transcribing", label: "Transcribing audio" },
-  { key: "generating_images", label: "Painting scenes" },
-  {
-    key: "rendering",
-    label: "Rendering video (longest step — feel free to cancel)",
-  },
+  { key: "transcribing", label: "Transcribing lyrics & writing visual prompts" },
+  { key: "generating_images", label: "Painting scene artwork" },
+  { key: "rendering", label: "Rendering MP4 natively via FFmpeg" },
 ];
 
 function stepState(currentStatus, key) {
@@ -20,7 +17,12 @@ function stepState(currentStatus, key) {
   return "pending";
 }
 
-export default function ProcessingStepper({ status, progress, error }) {
+export default function ProcessingStepper({ status, progress, error, scenes = [] }) {
+  const totalScenes = scenes.length;
+  const doneScenes = scenes.filter(
+    (s) => s.image_status === "completed" || s.image_status === "failed",
+  ).length;
+
   return (
     <div
       data-testid="processing-stepper"
@@ -39,6 +41,10 @@ export default function ProcessingStepper({ status, progress, error }) {
       <ul className="space-y-3">
         {STEPS.map((s) => {
           const st = stepState(status, s.key);
+          const extra =
+            s.key === "generating_images" && st === "active" && totalScenes > 0
+              ? ` (${doneScenes}/${totalScenes} scenes)`
+              : "";
           return (
             <li key={s.key} className="flex items-center gap-3">
               <span className="w-6 h-6 rounded-full border border-zinc-800 flex items-center justify-center">
@@ -61,6 +67,7 @@ export default function ProcessingStepper({ status, progress, error }) {
                 }`}
               >
                 {s.label}
+                {extra && <span className="font-mono text-xs text-zinc-400">{extra}</span>}
               </span>
             </li>
           );

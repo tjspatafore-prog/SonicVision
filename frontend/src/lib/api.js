@@ -1,8 +1,11 @@
 import axios from "axios";
 
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
+const BACKEND_URL = (import.meta.env.VITE_BACKEND_URL || "").replace(/\/$/, "");
 export const API = `${BACKEND_URL}/api`;
 export const api = axios.create({ baseURL: API });
+
+const DIRECT_UPLOAD_LIMIT = 3.5 * 1024 * 1024; // stay safely under Vercel's 4.5 MB limit
+const CHUNK_SIZE = 3 * 1024 * 1024;
 
 export const fileUrl = (projectId, filename) =>
   `${API}/files/${projectId}/${filename}`;
@@ -22,17 +25,96 @@ export const downloadSrtUrl = (projectId) =>
 export const teaserUrl = (projectId, ratio /* "9:16" | "1:1" */) =>
   `${API}/projects/${projectId}/teaser/${ratio.replace(":", "-")}`;
 
+export const getHealth = () => api.get("/health").then((r) => r.data);
 export const listProjects = () => api.get("/projects").then((r) => r.data);
 export const getProject = (id) => api.get(`/projects/${id}`).then((r) => r.data);
-export const createProject = (formData) =>
-  api.post("/projects", formData, { headers: { "Content-Type": "multipart/form-data" } }).then((r) => r.data);
+
+export const createProject = (formData, onProgress) =>
+  api
+    .post("/projects", formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+      onUploadProgress: (evt) => {
+        if (onProgress && evt.total) {
+          onProgress(Math.round((evt.loaded * 100) / evt.total));
+        }
+      },
+    })
+    .then((r) => r.data);
+
+export async function createProjectWithUpload(file, fields, onProgress) {
+  if (file.size <= DIRECT_UPLOAD_LIMIT) {
+    const formData = new FormData();
+    formData.append("audio", file);
+    Object.entries(fields).forEach(([k, v]) => {
+      if (v !== undefined && v !== null) {
+        formData.append(k, String(v));
+      }
+    });
+    return createProject(formData, onProgress);
+  }
+
+  // Chunked upload flow for larger files (> 3.5 MB)
+  const { upload_id } = await api.post("/uploads/init").then((r) => r.data);
+  const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+
+  for (let i = 0; i < totalChunks; i++) {
+    const start = i * CHUNK_SIZE;
+    const end = Math.min(file.size, start + CHUNK_SIZE);
+    const slice = file.slice(start, end);
+    await api.put(`/uploads/${upload_id}/chunk/${i}`, slice, {
+      headers: { "Content-Type": "application/octet-stream" },
+      onUploadProgress: (evt) => {
+        if (onProgress && evt.total) {
+          const chunkFrac = evt.loaded / evt.total;
+          const overall = Math.min(95, Math.round(((i + chunkFrac) / totalChunks) * 95));
+          onProgress(overall);
+        }
+      },
+    });
+  }
+
+  if (onProgress) onProgress(98);
+  const proj = await api
+    .post("/projects/from-upload", {
+      upload_id,
+      total_chunks: totalChunks,
+      filename: file.name,
+      ...fields,
+    })
+    .then((r) => r.data);
+  if (onProgress) onProgress(100);
+  return proj;
+}
+
 export const createProjectFromUrl = (body) =>
   api.post("/projects/from-url", body).then((r) => r.data);
-export const deleteProject = (id) => api.delete(`/projects/${id}`).then((r) => r.data);
+
+export const deleteProject = (id) =>
+  api.delete(`/projects/${id}`).then((r) => r.data);
+
+// Step pipeline endpoints (serverless-safe & resumable)
+export const runStepTranscribe = (projectId) =>
+  api.post(`/projects/${projectId}/steps/transcribe`).then((r) => r.data);
+
+export const runStepGenerateImages = (projectId, batchSize = 6) =>
+  api
+    .post(`/projects/${projectId}/steps/generate-images`, null, {
+      params: { batch_size: batchSize },
+    })
+    .then((r) => r.data);
+
+export const runStepRender = (projectId) =>
+  api.post(`/projects/${projectId}/steps/render`).then((r) => r.data);
+
+export const retryFailedScenes = (projectId) =>
+  api.post(`/projects/${projectId}/scenes/retry-failed`).then((r) => r.data);
 
 export const regenerateScene = (projectId, sceneIdx, imageIdx = 0) =>
-  api.post(`/projects/${projectId}/scenes/${sceneIdx}/regenerate-image`, null, { params: { image_idx: imageIdx } })
-     .then((r) => r.data);
+  api
+    .post(`/projects/${projectId}/scenes/${sceneIdx}/regenerate-image`, null, {
+      params: { image_idx: imageIdx },
+    })
+    .then((r) => r.data);
 
 export const updateOverlay = (projectId, overlay) =>
   api.put(`/projects/${projectId}/overlay`, overlay).then((r) => r.data);
@@ -47,11 +129,12 @@ export const cancelProject = (projectId) =>
   api.post(`/projects/${projectId}/cancel`).then((r) => r.data);
 
 export const setBurnSubtitles = (projectId, on) =>
-  api.put(`/projects/${projectId}/burn-subtitles`, { burn_subtitles: on }).then((r) => r.data);
+  api
+    .put(`/projects/${projectId}/burn-subtitles`, { burn_subtitles: on })
+    .then((r) => r.data);
 
 export const triggerTeaser = (projectId) =>
   api.post(`/projects/${projectId}/teaser`).then((r) => r.data);
 
 export const listFonts = () => api.get("/fonts").then((r) => r.data);
-
 export const getProviders = () => api.get("/providers").then((r) => r.data);
