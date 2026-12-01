@@ -90,6 +90,7 @@ class Scene(BaseModel):
     image_filename: Optional[str] = None
     image_filenames: List[str] = Field(default_factory=list)
     image_status: str = "pending"  # pending, generating, completed, failed
+    image_error: Optional[str] = None
     style_override: Optional[str] = None
     kind: str = "lyric"  # "lyric" | "title" | "instrumental"
     words: List[Dict[str, Any]] = Field(default_factory=list)
@@ -504,7 +505,7 @@ async def _step_transcribe_impl(project_id: str) -> Project:
         raise
 
 
-async def _step_generate_images_impl(project_id: str, batch_size: int = 6) -> Dict[str, Any]:
+async def _step_generate_images_impl(project_id: str, batch_size: int = 2) -> Dict[str, Any]:
     project = await _get_project(project_id)
     if project.status == "cancelled":
         return {
@@ -513,6 +514,7 @@ async def _step_generate_images_impl(project_id: str, batch_size: int = 6) -> Di
             "completed": sum(1 for s in project.scenes if s.image_status == "completed"),
             "failed": sum(1 for s in project.scenes if s.image_status == "failed"),
             "total": len(project.scenes),
+            "last_error": None,
         }
 
     pdir = storage.project_dir(project_id)
@@ -528,16 +530,18 @@ async def _step_generate_images_impl(project_id: str, batch_size: int = 6) -> Di
                 if ck and ck not in chorus_cache:
                     chorus_cache[ck] = list(s.image_filenames)
 
+    limit = max(1, min(8, int(batch_size)))
     pending = [s for s in scenes if s.image_status == "pending"]
-    batch = pending[: max(1, min(16, int(batch_size)))]
+    to_generate: List[Scene] = []
+    seen_chorus_in_batch: set[str] = set()
+    did_work = False
 
-    if batch:
+    if pending:
         await _update_fields(project_id, status="generating_images")
-        sem = asyncio.Semaphore(4)
-        to_generate: List[Scene] = []
+        sem = asyncio.Semaphore(3)
 
-        # First pass: handle chorus reuse synchronously/fast inside batch
-        for sc in batch:
+        # First pass: resolve already-cached chorus duplicates and select up to `limit` unique scenes
+        for sc in pending:
             ck = scene_builder.text_key(sc.text) if (project.reuse_chorus_images and sc.kind == "lyric") else ""
             if ck and ck in chorus_cache:
                 reused_filenames: List[str] = []
@@ -556,11 +560,20 @@ async def _step_generate_images_impl(project_id: str, batch_size: int = 6) -> Di
                 sc.image_filenames = reused_filenames
                 sc.image_filename = reused_filenames[0]
                 sc.image_status = "completed"
-            else:
-                # Reserve chorus slot or mark to generate
+                sc.image_error = None
+                did_work = True
+            elif len(to_generate) < limit:
+                if ck and ck in seen_chorus_in_batch:
+                    # Leave duplicate chorus scene pending so next batch can reuse the generated image
+                    continue
+                if ck:
+                    seen_chorus_in_batch.add(ck)
                 to_generate.append(sc)
+                did_work = True
 
-        # Generate remaining unique scenes in batch concurrently
+        # Generate selected unique scenes in batch concurrently
+        errors: List[str] = []
+
         async def gen_one(sc: Scene) -> None:
             if await _is_cancelled(project_id):
                 return
@@ -594,17 +607,24 @@ async def _step_generate_images_impl(project_id: str, batch_size: int = 6) -> Di
                     sc.image_filenames = filenames
                     sc.image_filename = filenames[0]
                     sc.image_status = "completed"
+                    sc.image_error = None
                 except Exception as exc:
-                    logger.exception("[%s] Image gen failed for scene %d: %s", project_id, sc.idx, exc)
+                    err_str = str(exc).strip()[:300] or type(exc).__name__
+                    errors.append(err_str)
+                    logger.exception("[%s] Image gen failed for scene %d: %s", project_id, sc.idx, err_str)
                     if filenames:
                         sc.image_filenames = filenames
                         sc.image_filename = filenames[0]
                         sc.image_status = "completed"
+                        sc.image_error = None
                     else:
                         sc.image_status = "failed"
+                        sc.image_error = err_str
 
         if to_generate:
             await asyncio.gather(*(gen_one(sc) for sc in to_generate))
+    else:
+        errors = []
 
     if await _is_cancelled(project_id):
         return {
@@ -613,6 +633,7 @@ async def _step_generate_images_impl(project_id: str, batch_size: int = 6) -> Di
             "completed": sum(1 for s in scenes if s.image_status == "completed"),
             "failed": sum(1 for s in scenes if s.image_status == "failed"),
             "total": len(scenes),
+            "last_error": None,
         }
 
     completed = sum(1 for s in scenes if s.image_status == "completed")
@@ -620,25 +641,35 @@ async def _step_generate_images_impl(project_id: str, batch_size: int = 6) -> Di
     remaining = sum(1 for s in scenes if s.image_status in ("pending", "generating"))
     total = len(scenes)
     progress = 20 + int(62 * (completed + failed) / max(1, total))
+    last_error = errors[-1] if errors else None
 
     next_status = "generating_images"
     err_msg = None
     if remaining == 0:
         if completed == 0:
             next_status = "failed"
-            err_msg = "All scene image generations failed. Check your API keys and quotas."
+            if last_error:
+                err_msg = f"All scene image generations failed ({project.image_provider}): {last_error}"
+            else:
+                first_scene_err = next((s.image_error for s in scenes if s.image_error), None)
+                err_msg = (
+                    f"All scene image generations failed ({project.image_provider}): {first_scene_err}"
+                    if first_scene_err
+                    else f"All scene image generations failed ({project.image_provider}). Check your API keys and quotas."
+                )
         else:
             next_status = "rendering"
             progress = 85
 
-    await _update_fields(
-        project_id,
-        scenes=[s.model_dump() for s in scenes],
-        file_urls=file_urls,
-        status=next_status,
-        progress=progress,
-        **({"error_message": err_msg} if err_msg else {}),
-    )
+    if did_work or remaining == 0:
+        await _update_fields(
+            project_id,
+            scenes=[s.model_dump() for s in scenes],
+            file_urls=file_urls,
+            status=next_status,
+            progress=progress,
+            **({"error_message": err_msg} if err_msg else {}),
+        )
     updated = await _get_project(project_id)
     return {
         "project": updated,
@@ -646,6 +677,7 @@ async def _step_generate_images_impl(project_id: str, batch_size: int = 6) -> Di
         "completed": completed,
         "failed": failed,
         "total": total,
+        "last_error": last_error,
     }
 
 
@@ -1346,7 +1378,7 @@ async def step_transcribe(project_id: str, request: Request):
 
 
 @api_router.post("/projects/{project_id}/steps/generate-images")
-async def step_generate_images(project_id: str, request: Request, batch_size: int = 6):
+async def step_generate_images(project_id: str, request: Request, batch_size: int = 2):
     project = await _get_project(project_id)
     _assert_project_access(project, request)
     try:
@@ -1377,6 +1409,7 @@ async def retry_failed_scenes(project_id: str, request: Request):
     for s in project.scenes:
         if s.image_status == "failed":
             s.image_status = "pending"
+            s.image_error = None
             changed = True
     if changed:
         project.status = "generating_images"

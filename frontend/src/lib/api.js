@@ -150,17 +150,18 @@ export const deleteProject = (id) =>
 
 // Step pipeline endpoints (serverless-safe & resumable)
 export const runStepTranscribe = (projectId) =>
-  api.post(`/projects/${projectId}/steps/transcribe`).then((r) => r.data);
+  api.post(`/projects/${projectId}/steps/transcribe`, null, { timeout: 180000 }).then((r) => r.data);
 
-export const runStepGenerateImages = (projectId, batchSize = 6) =>
+export const runStepGenerateImages = (projectId, batchSize = 2) =>
   api
     .post(`/projects/${projectId}/steps/generate-images`, null, {
       params: { batch_size: batchSize },
+      timeout: 90000,
     })
     .then((r) => r.data);
 
 export const runStepRender = (projectId) =>
-  api.post(`/projects/${projectId}/steps/render`).then((r) => r.data);
+  api.post(`/projects/${projectId}/steps/render`, null, { timeout: 180000 }).then((r) => r.data);
 
 export const retryFailedScenes = (projectId) =>
   api.post(`/projects/${projectId}/scenes/retry-failed`).then((r) => r.data);

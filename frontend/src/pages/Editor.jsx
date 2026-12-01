@@ -61,6 +61,8 @@ export default function Editor() {
   const [previewTime, setPreviewTime] = useState(0);
   const [editingScene, setEditingScene] = useState(null);
   const [baking, setBaking] = useState(false);
+  const [pipelineError, setPipelineError] = useState(null);
+  const [pipelinePaused, setPipelinePaused] = useState(false);
 
   const videoRef = useRef(null);
   const waveformRef = useRef(null);
@@ -99,6 +101,8 @@ export default function Editor() {
       if (!activeStatuses.includes(initialProj.status)) return;
 
       pipelineRunningRef.current = true;
+      setPipelineError(null);
+      setPipelinePaused(false);
       let cur = initialProj;
       try {
         if (cur.status === "created" || cur.status === "transcribing") {
@@ -108,12 +112,32 @@ export default function Editor() {
           setProject(cur);
         }
 
+        let consecutiveTransientErrors = 0;
         while (cur.status === "generating_images" && !cancelledRef.current) {
-          const res = await runStepGenerateImages(id, 6);
+          const batchSize = (cur.images_per_scene || 1) > 1 ? 1 : 2;
+          let res;
+          try {
+            res = await runStepGenerateImages(id, batchSize);
+            consecutiveTransientErrors = 0;
+          } catch (stepErr) {
+            const httpStatus = stepErr?.response?.status;
+            const isTransient = !httpStatus || httpStatus >= 502;
+            if (isTransient && consecutiveTransientErrors < 2 && !cancelledRef.current) {
+              consecutiveTransientErrors += 1;
+              await new Promise((r) => setTimeout(r, 2000));
+              continue;
+            }
+            throw stepErr;
+          }
           if (cancelledRef.current) return;
           cur = res.project;
           setProject(cur);
-          if (res.remaining === 0) break;
+          if (res.last_error) {
+            setPipelineError(`Scene image warning: ${res.last_error}`);
+          } else if (res.failed === 0) {
+            setPipelineError(null);
+          }
+          if (res.remaining === 0 || cur.status !== "generating_images") break;
         }
 
         if (cur.status === "rendering" && !cancelledRef.current) {
@@ -124,7 +148,10 @@ export default function Editor() {
         }
       } catch (e) {
         if (!cancelledRef.current) {
-          toast.error(e.response?.data?.detail || e.message || "Pipeline step failed");
+          const msg = e.response?.data?.detail || e.message || "Pipeline step failed";
+          setPipelineError(msg);
+          setPipelinePaused(true);
+          toast.error(msg);
           getProject(id).then((latest) => setProject(latest)).catch(() => {});
         }
       } finally {
@@ -134,12 +161,25 @@ export default function Editor() {
     [id],
   );
 
+  const handleResumePipeline = useCallback(async () => {
+    setPipelineError(null);
+    setPipelinePaused(false);
+    let latest = project;
+    try {
+      latest = await getProject(id);
+      setProject(latest);
+    } catch {
+      // fall back to current state
+    }
+    drivePipeline(latest || project);
+  }, [id, project, drivePipeline]);
+
   useEffect(() => {
-    if (!project) return;
+    if (!project || pipelinePaused) return;
     if (["created", "transcribing", "generating_images", "rendering"].includes(project.status)) {
       drivePipeline(project);
     }
-  }, [project?.status, drivePipeline]);
+  }, [project?.status, pipelinePaused, drivePipeline]);
 
   // 60fps requestAnimationFrame video time sync for smooth Karaoke/Kinetic overlays
   useEffect(() => {
@@ -528,8 +568,11 @@ export default function Editor() {
           <ProcessingStepper
             status={project.status}
             progress={project.progress}
-            error={project.error_message}
+            error={project.error_message || (pipelinePaused ? pipelineError : null)}
+            warning={!pipelinePaused ? pipelineError : null}
             scenes={project.scenes}
+            paused={pipelinePaused}
+            onResume={handleResumePipeline}
           />
         </div>
       )}

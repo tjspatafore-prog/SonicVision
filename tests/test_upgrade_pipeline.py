@@ -183,3 +183,113 @@ def test_api_health_providers_and_chunked_upload(tmp_path, monkeypatch):
     del_res = client.delete(f"/api/projects/{pid}")
     assert del_res.status_code == 200
     assert not (tmp_path / pid).exists()
+
+
+def test_with_retries_skips_non_retryable_errors():
+    import asyncio
+    import providers
+
+    calls = {"perm": 0, "transient": 0}
+
+    async def perm_fail():
+        calls["perm"] += 1
+        raise RuntimeError("403 PERMISSION_DENIED: key blocked")
+
+    async def transient_then_ok():
+        calls["transient"] += 1
+        if calls["transient"] < 2:
+            raise RuntimeError("503 service unavailable")
+        return "ok"
+
+    async def _run():
+        try:
+            await providers.with_retries(perm_fail, attempts=3, base_delay=0.01, what="perm")
+            assert False, "Expected permanent error to raise"
+        except RuntimeError as exc:
+            assert "403" in str(exc)
+        res = await providers.with_retries(transient_then_ok, attempts=3, base_delay=0.01, what="transient")
+        assert res == "ok"
+
+    asyncio.run(_run())
+    assert calls["perm"] == 1
+    assert calls["transient"] == 2
+
+
+def test_step_generate_images_batches_and_surfaces_errors(tmp_path, monkeypatch):
+    import db as db_mod
+    import server as srv
+
+    monkeypatch.setenv("SONICVISION_SCRATCH_DIR", str(tmp_path))
+    monkeypatch.delenv("BLOB_READ_WRITE_TOKEN", raising=False)
+    monkeypatch.delenv("MONGO_URL", raising=False)
+    monkeypatch.delenv("MONGODB_URI", raising=False)
+
+    test_store = db_mod.ProjectStore()
+    test_store._json_path = tmp_path / "_projects.json"
+    monkeypatch.setattr(srv, "store", test_store)
+    monkeypatch.setattr(db_mod, "store", test_store)
+
+    client = TestClient(srv.app)
+    create_res = client.post(
+        "/api/projects",
+        data={"name": "Batch Test", "style": "cinematic", "reuse_chorus_images": "true"},
+        files={"audio": ("track.mp3", b"ID3-fake-audio", "audio/mpeg")},
+    )
+    assert create_res.status_code == 200
+    pid = create_res.json()["id"]
+
+    # Seed 5 pending scenes (idx 4 repeats chorus lyric from idx 1)
+    seeded_scenes = [
+        srv.Scene(idx=0, start=0.0, end=2.0, text="Opening title", kind="title"),
+        srv.Scene(idx=1, start=2.0, end=4.0, text="Dancing in the rain", kind="lyric"),
+        srv.Scene(idx=2, start=4.0, end=6.0, text="Bad scene trigger", kind="lyric"),
+        srv.Scene(idx=3, start=6.0, end=8.0, text="Under neon lights", kind="lyric"),
+        srv.Scene(idx=4, start=8.0, end=10.0, text="Dancing in the rain", kind="lyric"),
+    ]
+    import asyncio
+    asyncio.run(
+        srv._update_fields(
+            pid,
+            status="generating_images",
+            progress=20,
+            scenes=[s.model_dump() for s in seeded_scenes],
+        )
+    )
+
+    gen_calls = []
+
+    async def fake_generate_scene_image(lyric, out_path, *args, **kwargs):
+        gen_calls.append(lyric)
+        if "Bad scene" in lyric:
+            raise RuntimeError("403 quota exceeded for billing account")
+        Image.new("RGB", (64, 36), (120, 80, 200)).save(out_path)
+        return out_path
+
+    monkeypatch.setattr(srv, "generate_scene_image", fake_generate_scene_image)
+
+    # Batch 1 (batch_size=2 -> idx 0 & idx 1)
+    r1 = client.post(f"/api/projects/{pid}/steps/generate-images?batch_size=2")
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["completed"] == 2
+    assert b1["remaining"] == 3
+    assert b1["last_error"] is None
+
+    # Batch 2 (batch_size=2 -> idx 4 reused from idx 1 cache, idx 2 fails, idx 3 succeeds)
+    r2 = client.post(f"/api/projects/{pid}/steps/generate-images?batch_size=2")
+    assert r2.status_code == 200
+    b2 = r2.json()
+    assert b2["remaining"] == 0
+    assert b2["completed"] == 4
+    assert b2["failed"] == 1
+    assert "403 quota exceeded" in (b2["last_error"] or "")
+    assert b2["project"]["status"] == "rendering"
+    failed_scene = b2["project"]["scenes"][2]
+    assert failed_scene["image_status"] == "failed"
+    assert "403 quota exceeded" in (failed_scene["image_error"] or "")
+    # Chorus scene idx 4 was reused without calling fake_generate_scene_image twice for "Dancing in the rain"
+    assert gen_calls.count("Dancing in the rain") == 1
+
+    # Cleanup
+    assert client.delete(f"/api/projects/{pid}").status_code == 200
+

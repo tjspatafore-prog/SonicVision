@@ -445,7 +445,7 @@ async def generate_scene_image(
 
     return await providers.with_retries(
         _do,
-        attempts=3,
+        attempts=2,
         base_delay=1.5,
         what=f"generate_scene_image({resolved_provider})",
     )

@@ -254,8 +254,12 @@ def openai_client():
     from openai import AsyncOpenAI
     key = _env("OPENAI_API_KEY")
     if not key:
-        raise RuntimeError("OPENAI_API_KEY is not set. Add it in Account Settings or backend/.env.")
-    return _cache_get_or_create("openai", key, lambda k: AsyncOpenAI(api_key=k))
+        raise RuntimeError("OPENAI_API_KEY is not set. Add it in API Keys or backend/.env.")
+    return _cache_get_or_create(
+        "openai",
+        key,
+        lambda k: AsyncOpenAI(api_key=k, timeout=45.0, max_retries=0),
+    )
 
 
 def xai_client():
@@ -263,9 +267,16 @@ def xai_client():
     from openai import AsyncOpenAI
     key = _env("XAI_API_KEY")
     if not key:
-        raise RuntimeError("XAI_API_KEY is not set. Add it in Account Settings or backend/.env.")
+        raise RuntimeError("XAI_API_KEY is not set. Add it in API Keys or backend/.env.")
     return _cache_get_or_create(
-        "xai", key, lambda k: AsyncOpenAI(api_key=k, base_url="https://api.x.ai/v1")
+        "xai",
+        key,
+        lambda k: AsyncOpenAI(
+            api_key=k,
+            base_url="https://api.x.ai/v1",
+            timeout=45.0,
+            max_retries=0,
+        ),
     )
 
 
@@ -312,6 +323,28 @@ async def test_provider_key(provider: str, raw_key: str) -> Dict[str, Any]:
 
 
 # ---------- Retry helper ----------
+_NON_RETRYABLE_TOKENS = (
+    "400",
+    "401",
+    "403",
+    "404",
+    "invalid_argument",
+    "permission_denied",
+    "api_key_invalid",
+    "invalid api key",
+    "unauthorized",
+    "billing",
+    "insufficient_quota",
+    "content_policy",
+)
+
+
+def _is_non_retryable(exc: Exception) -> bool:
+    """Return True for permanent client/auth/billing errors that should not retry."""
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _NON_RETRYABLE_TOKENS)
+
+
 async def with_retries(fn, *, attempts: int = 3, base_delay: float = 2.0, what: str = "call"):
     last: Optional[BaseException] = None
     for i in range(attempts):
@@ -319,6 +352,9 @@ async def with_retries(fn, *, attempts: int = 3, base_delay: float = 2.0, what: 
             return await fn()
         except Exception as exc:  # noqa: BLE001 — we re-raise the last one
             last = exc
+            if _is_non_retryable(exc):
+                logger.warning("%s failed with non-retryable error: %s", what, str(exc)[:200])
+                raise
             if i < attempts - 1:
                 delay = base_delay * (2 ** i)
                 logger.warning("%s failed (attempt %d/%d): %s — retrying in %.1fs",
@@ -475,7 +511,7 @@ async def generate_image(
         }
         if quality in ("low", "medium"):
             body["quality"] = quality
-        async with httpx.AsyncClient(timeout=180) as c:
+        async with httpx.AsyncClient(timeout=45) as c:
             r = await c.post(
                 "https://api.x.ai/v1/images/generations",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -501,25 +537,32 @@ async def generate_image(
 
     if provider == "gemini":
         from google.genai import types as gt
-        cfg_kwargs: Dict[str, Any] = {"response_modalities": ["IMAGE"]}
+        cfg_kwargs: Dict[str, Any] = {"response_modalities": ["TEXT", "IMAGE"]}
         try:
             cfg_kwargs["image_config"] = gt.ImageConfig(aspect_ratio=aspect_ratio)
         except Exception:  # older SDKs lack ImageConfig — fall back to prompt-only framing
             pass
         model = m["gemini_image"]
         try:
-            resp = await gemini_client().aio.models.generate_content(
-                model=model,
-                contents=[prompt],
-                config=gt.GenerateContentConfig(**cfg_kwargs),
-            )
-        except Exception as exc:
-            if "404" in str(exc) or "not found" in str(exc).lower():
-                logger.warning("Gemini image model '%s' not found; retrying with gemini-2.0-flash-exp-image-generation", model)
-                resp = await gemini_client().aio.models.generate_content(
-                    model="gemini-2.0-flash-exp-image-generation",
+            resp = await asyncio.wait_for(
+                gemini_client().aio.models.generate_content(
+                    model=model,
                     contents=[prompt],
                     config=gt.GenerateContentConfig(**cfg_kwargs),
+                ),
+                timeout=45.0,
+            )
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "404" in msg or "not found" in msg or "invalid_argument" in msg or "image_config" in msg:
+                logger.warning("Gemini image model '%s' failed (%s); retrying with gemini-2.0-flash-exp-image-generation", model, str(exc)[:160])
+                resp = await asyncio.wait_for(
+                    gemini_client().aio.models.generate_content(
+                        model="gemini-2.0-flash-exp-image-generation",
+                        contents=[prompt],
+                        config=gt.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]),
+                    ),
+                    timeout=45.0,
                 )
             else:
                 raise
@@ -538,14 +581,44 @@ async def generate_image(
         q = quality if quality in ("low", "medium", "high", "auto") else "low"
         model = m["openai_image"]
         try:
-            resp = await openai_client().images.generate(
-                model=model, prompt=prompt, size=size, quality=q, n=1,
+            resp = await asyncio.wait_for(
+                openai_client().images.generate(
+                    model=model, prompt=prompt, size=size, quality=q, n=1,
+                ),
+                timeout=45.0,
             )
         except Exception as exc:
-            if "404" in str(exc) or "model_not_found" in str(exc).lower():
+            msg = str(exc).lower()
+            if ("404" in msg or "model_not_found" in msg) and model != "gpt-image-1-mini":
                 logger.warning("OpenAI image model '%s' not found; retrying with gpt-image-1-mini", model)
-                resp = await openai_client().images.generate(
-                    model="gpt-image-1-mini", prompt=prompt, size=size, quality=q, n=1,
+                try:
+                    resp = await asyncio.wait_for(
+                        openai_client().images.generate(
+                            model="gpt-image-1-mini", prompt=prompt, size=size, quality=q, n=1,
+                        ),
+                        timeout=45.0,
+                    )
+                except Exception as exc2:
+                    msg2 = str(exc2).lower()
+                    if "403" in msg2 or "404" in msg2 or "verified" in msg2 or "model_not_found" in msg2:
+                        logger.warning("gpt-image-1-mini unavailable (%s); falling back to dall-e-3", str(exc2)[:160])
+                        dalle_size = "1792x1024" if aspect_ratio == "16:9" else "1024x1792"
+                        resp = await asyncio.wait_for(
+                            openai_client().images.generate(
+                                model="dall-e-3", prompt=prompt, size=dalle_size, response_format="b64_json", n=1,
+                            ),
+                            timeout=45.0,
+                        )
+                    else:
+                        raise
+            elif "403" in msg or "404" in msg or "verified" in msg or "model_not_found" in msg:
+                logger.warning("OpenAI image model '%s' unavailable (%s); falling back to dall-e-3", model, str(exc)[:160])
+                dalle_size = "1792x1024" if aspect_ratio == "16:9" else "1024x1792"
+                resp = await asyncio.wait_for(
+                    openai_client().images.generate(
+                        model="dall-e-3", prompt=prompt, size=dalle_size, response_format="b64_json", n=1,
+                    ),
+                    timeout=45.0,
                 )
             else:
                 raise
