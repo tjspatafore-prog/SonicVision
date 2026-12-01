@@ -239,10 +239,15 @@ def _cache_get_or_create(vendor: str, key: str, factory):
 
 def gemini_client():
     from google import genai
+    from google.genai import types as gt
     key = _env("GOOGLE_AI_API_KEY")
     if not key:
-        raise RuntimeError("GOOGLE_AI_API_KEY is not set. Add it in Account Settings or backend/.env.")
-    return _cache_get_or_create("google", key, lambda k: genai.Client(api_key=k))
+        raise RuntimeError("GOOGLE_AI_API_KEY is not set. Add it in API Keys or backend/.env.")
+    return _cache_get_or_create(
+        "google",
+        key,
+        lambda k: genai.Client(api_key=k, http_options=gt.HttpOptions(api_version="v1beta")),
+    )
 
 
 def openai_client():

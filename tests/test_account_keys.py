@@ -201,3 +201,17 @@ def test_public_settings_keys_and_browser_headers_without_login(tmp_path, monkey
     assert r_hdr.json()["keys"]["openai"] is True
     assert client.get("/api/providers").json()["keys"]["openai"] is False
 
+
+def test_gemini_client_uses_v1beta_api_version():
+    import providers
+
+    providers._client_cache.clear()
+    token = providers.set_request_keys({"google": "AIzaSyTestV1BetaKey123456"})
+    try:
+        client = providers.gemini_client()
+        assert client._api_client._http_options.api_version == "v1beta"
+    finally:
+        providers.reset_request_keys(token)
+        providers._client_cache.clear()
+
+
