@@ -290,8 +290,74 @@ def _account_keys_payload(user: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+_HEADER_TO_PROVIDER = {
+    "x-key-google": "google",
+    "x-key-openai": "openai",
+    "x-key-xai": "xai",
+    "x-key-anthropic": "anthropic",
+    "x-key-deepgram": "deepgram",
+}
+
+
+def _extract_header_keys(request: Request) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for hdr, provider in _HEADER_TO_PROVIDER.items():
+        val = (request.headers.get(hdr) or "").strip()
+        if val:
+            out[provider] = val
+    return out
+
+
+async def _public_settings_keys_payload(request: Optional[Request] = None) -> Dict[str, Any]:
+    settings_doc = await store.get_settings()
+    enc = settings_doc.get("encrypted_keys") or {}
+    hints = settings_doc.get("key_hints") or {}
+    hdr_keys = _extract_header_keys(request) if request else {}
+
+    items = []
+    for p in auth_vault.SUPPORTED_KEY_PROVIDERS:
+        hdr_val = hdr_keys.get(p, "")
+        saved_on_server = bool(enc.get(p))
+        srv_env = bool((os.environ.get(_PROVIDER_ENV_MAP[p]) or "").strip())
+        if hdr_val:
+            source = "browser"
+            configured = True
+            hint = auth_vault.mask_key(hdr_val)
+        elif saved_on_server:
+            source = "saved"
+            configured = True
+            hint = hints.get(p, "")
+        elif srv_env:
+            source = "server"
+            configured = True
+            hint = ""
+        else:
+            source = "none"
+            configured = False
+            hint = ""
+        items.append({
+            "provider": p,
+            "configured": configured,
+            "saved_on_server": saved_on_server,
+            "hint": hint,
+            "server_fallback": srv_env,
+            "source": source,
+        })
+    return {
+        "providers": items,
+        "encryption_secret_configured": auth_vault.has_explicit_secret(),
+    }
+
+
 @app.middleware("http")
 async def attach_user_context(request: Request, call_next):
+    merged_keys: Dict[str, str] = {}
+    try:
+        settings_doc = await store.get_settings()
+        merged_keys.update(auth_vault.decrypt_keys(settings_doc.get("encrypted_keys") or {}))
+    except Exception as exc:
+        logger.debug("Public settings lookup skipped: %s", exc)
+
     raw_token = request.cookies.get(SESSION_COOKIE)
     if not raw_token:
         auth_hdr = request.headers.get("authorization") or ""
@@ -299,7 +365,6 @@ async def attach_user_context(request: Request, call_next):
             raw_token = auth_hdr[7:].strip()
 
     user = None
-    decrypted_keys: Optional[Dict[str, str]] = None
     if raw_token:
         try:
             sess = await store.get_session_by_hash(auth_vault.hash_session_token(raw_token))
@@ -308,12 +373,14 @@ async def attach_user_context(request: Request, call_next):
                 if exp > datetime.now(timezone.utc):
                     user = await store.get_user_by_id(sess["user_id"])
                     if user:
-                        decrypted_keys = auth_vault.decrypt_keys(user.get("encrypted_keys") or {})
+                        merged_keys.update(auth_vault.decrypt_keys(user.get("encrypted_keys") or {}))
         except Exception as exc:
             logger.debug("Session lookup skipped: %s", exc)
 
+    merged_keys.update(_extract_header_keys(request))
+
     request.state.user = user
-    tok = providers.set_request_keys(decrypted_keys)
+    tok = providers.set_request_keys(merged_keys or None)
     try:
         return await call_next(request)
     finally:
@@ -712,17 +779,19 @@ async def _step_render_impl(project_id: str) -> Project:
 
 async def _run_pipeline(project_id: str) -> None:
     """Optional background full-pipeline runner for auto_run callers."""
-    keys: Optional[Dict[str, str]] = None
+    keys: Dict[str, str] = {}
     try:
+        settings_doc = await store.get_settings()
+        keys.update(auth_vault.decrypt_keys(settings_doc.get("encrypted_keys") or {}))
         proj = await _get_project(project_id)
         if proj.user_id:
             owner = await store.get_user_by_id(proj.user_id)
             if owner:
-                keys = auth_vault.decrypt_keys(owner.get("encrypted_keys") or {})
+                keys.update(auth_vault.decrypt_keys(owner.get("encrypted_keys") or {}))
     except Exception:
-        keys = None
+        pass
 
-    with providers.use_keys(keys):
+    with providers.use_keys(keys or None):
         try:
             await _step_transcribe_impl(project_id)
             while True:
@@ -900,6 +969,68 @@ async def claim_guest_projects(request: Request):
         raise HTTPException(403, "Claiming unowned projects is disabled in hosted mode")
     claimed = await store.claim_unowned_projects(user["id"])
     return {"claimed": claimed}
+
+
+# ---------- Public Direct API Keys Settings (No Sign-In Required) ----------
+@api_router.get("/settings/keys")
+async def get_public_keys(request: Request):
+    return await _public_settings_keys_payload(request)
+
+
+@api_router.put("/settings/keys")
+async def update_public_keys(body: KeysUpdateBody, request: Request):
+    settings_doc = await store.get_settings()
+    enc = dict(settings_doc.get("encrypted_keys") or {})
+    hints = dict(settings_doc.get("key_hints") or {})
+
+    for provider, raw_val in (body.keys or {}).items():
+        if provider not in auth_vault.SUPPORTED_KEY_PROVIDERS:
+            raise HTTPException(400, f"Unsupported provider: {provider}")
+        if raw_val is None:
+            continue
+        cleaned = raw_val.strip()
+        if cleaned == "":
+            enc.pop(provider, None)
+            hints.pop(provider, None)
+        else:
+            enc[provider] = auth_vault.encrypt_secret(cleaned)
+            hints[provider] = auth_vault.mask_key(cleaned)
+
+    settings_doc["encrypted_keys"] = enc
+    settings_doc["key_hints"] = hints
+    await store.save_settings(settings_doc)
+    return await _public_settings_keys_payload(request)
+
+
+@api_router.delete("/settings/keys/{provider}")
+async def delete_public_key(provider: str, request: Request):
+    if provider not in auth_vault.SUPPORTED_KEY_PROVIDERS:
+        raise HTTPException(400, f"Unsupported provider: {provider}")
+    settings_doc = await store.get_settings()
+    enc = dict(settings_doc.get("encrypted_keys") or {})
+    hints = dict(settings_doc.get("key_hints") or {})
+    enc.pop(provider, None)
+    hints.pop(provider, None)
+    settings_doc["encrypted_keys"] = enc
+    settings_doc["key_hints"] = hints
+    await store.save_settings(settings_doc)
+    return await _public_settings_keys_payload(request)
+
+
+@api_router.post("/settings/keys/test")
+async def test_public_key(body: KeyTestBody, request: Request):
+    if body.provider not in auth_vault.SUPPORTED_KEY_PROVIDERS:
+        raise HTTPException(400, f"Unsupported provider: {body.provider}")
+    raw = (body.api_key or "").strip()
+    if not raw:
+        raw = _extract_header_keys(request).get(body.provider, "")
+    if not raw:
+        settings_doc = await store.get_settings()
+        cipher = (settings_doc.get("encrypted_keys") or {}).get(body.provider, "")
+        raw = auth_vault.decrypt_secret(cipher)
+    if not raw:
+        return {"ok": False, "message": "No API key provided or saved for this provider."}
+    return await providers.test_provider_key(body.provider, raw)
 
 
 @api_router.get("/style-presets")

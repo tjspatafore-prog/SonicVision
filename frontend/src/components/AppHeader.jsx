@@ -1,10 +1,8 @@
 import { Link, useLocation } from "react-router-dom";
-import { Disc3, KeyRound, Settings as SettingsIcon } from "lucide-react";
-import { useAuth } from "@/context/AuthContext";
+import { Disc3, KeyRound } from "lucide-react";
 
 export default function AppHeader() {
   const loc = useLocation();
-  const { user } = useAuth();
   const onSettings = loc.pathname === "/settings" || loc.pathname === "/account";
 
   return (
@@ -44,20 +42,8 @@ export default function AppHeader() {
               onSettings ? "text-amber-500" : "text-zinc-400 hover:text-zinc-100"
             }`}
           >
-            {user ? (
-              <>
-                <span className="w-5 h-5 rounded-full bg-amber-500/20 border border-amber-500/50 text-amber-400 text-[11px] font-medium inline-flex items-center justify-center uppercase">
-                  {(user.name || user.email || "U")[0]}
-                </span>
-                <span className="hidden sm:inline">Account &amp; Keys</span>
-                <SettingsIcon className="w-3.5 h-3.5 sm:hidden" />
-              </>
-            ) : (
-              <>
-                <KeyRound className="w-3.5 h-3.5" />
-                <span>Account &amp; Keys</span>
-              </>
-            )}
+            <KeyRound className="w-3.5 h-3.5" />
+            <span>API Keys</span>
           </Link>
           <Link
             to="/new"

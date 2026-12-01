@@ -160,3 +160,44 @@ def test_project_ownership_isolation_between_users(tmp_path, monkeypatch):
 
     # User A can delete her own project
     assert client_a.delete(f"/api/projects/{pid}").status_code == 200
+
+
+def test_public_settings_keys_and_browser_headers_without_login(tmp_path, monkeypatch):
+    srv, _ = _isolated_app(tmp_path, monkeypatch)
+    client = TestClient(srv.app)
+
+    # Initially empty
+    r0 = client.get("/api/settings/keys")
+    assert r0.status_code == 200
+    assert all(not row["configured"] for row in r0.json()["providers"])
+
+    # Save encrypted key directly via public settings endpoint (no login)
+    raw_google = "AIzaSyPublicTestKey99887766"
+    r_put = client.put("/api/settings/keys", json={"keys": {"google": raw_google}})
+    assert r_put.status_code == 200
+    assert raw_google not in r_put.text
+    g_row = next(p for p in r_put.json()["providers"] if p["provider"] == "google")
+    assert g_row["configured"] is True
+    assert g_row["saved_on_server"] is True
+    assert g_row["hint"] == "AIza••••7766"
+
+    # Encrypted at rest on disk
+    settings_disk = (tmp_path / "_settings.json").read_text(encoding="utf-8")
+    assert raw_google not in settings_disk
+
+    # Active in /api/providers without auth
+    assert client.get("/api/providers").json()["keys"]["google"] is True
+
+    # Delete public key
+    assert client.delete("/api/settings/keys/google").status_code == 200
+    assert client.get("/api/providers").json()["keys"]["google"] is False
+
+    # Browser X-Key-* header activates provider per-request without persisting or leaking
+    r_hdr = client.get(
+        "/api/providers",
+        headers={"X-Key-Openai": "sk-proj-BrowserHeaderOnly12345"},
+    )
+    assert r_hdr.status_code == 200
+    assert r_hdr.json()["keys"]["openai"] is True
+    assert client.get("/api/providers").json()["keys"]["openai"] is False
+

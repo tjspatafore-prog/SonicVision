@@ -48,10 +48,7 @@ class ProjectStore:
         uri = _mongo_uri()
         if not uri:
             if os.environ.get("VERCEL"):
-                raise HTTPException(
-                    503,
-                    "Database is not configured. Connect MongoDB Atlas in Vercel Marketplace (MONGODB_URI).",
-                )
+                logger.warning("MONGODB_URI not configured; using ephemeral scratch JSON store")
             return None
         if self._client is None:
             from motor.motor_asyncio import AsyncIOMotorClient
@@ -69,6 +66,9 @@ class ProjectStore:
 
     def _sessions_path(self) -> Path:
         return self._json_path.parent / "_sessions.json"
+
+    def _settings_path(self) -> Path:
+        return self._json_path.parent / "_settings.json"
 
     def _read_map_unlocked(self, path: Path) -> Dict[str, Dict[str, Any]]:
         if not path.exists():
@@ -308,6 +308,25 @@ class ProjectStore:
             filtered = {k: v for k, v in sessions.items() if v.get("user_id") != user_id}
             if len(filtered) != len(sessions):
                 self._write_map_unlocked(self._sessions_path(), filtered)
+
+    async def get_settings(self) -> Dict[str, Any]:
+        db = self._ensure_client()
+        if db is not None:
+            doc = await db.settings.find_one({"id": "global"}, {"_id": 0})
+            return doc or {"id": "global"}
+        async with self._lock:
+            return self._read_map_unlocked(self._settings_path()) or {"id": "global"}
+
+    async def save_settings(self, data: Dict[str, Any]) -> None:
+        doc = dict(data)
+        doc["id"] = "global"
+        doc["updated_at"] = datetime.now(timezone.utc).isoformat()
+        db = self._ensure_client()
+        if db is not None:
+            await db.settings.replace_one({"id": "global"}, doc, upsert=True)
+            return
+        async with self._lock:
+            self._write_map_unlocked(self._settings_path(), doc)
 
     async def close(self) -> None:
         if self._client is not None:

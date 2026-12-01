@@ -223,7 +223,7 @@ export default function NewProject() {
               {!hasGoogleKey
                 ? "Google AI API key is needed for lyric transcription."
                 : "Add at least one AI image provider key (OpenAI, Grok, or Google) to paint scenes."}{" "}
-              Save your personal API keys directly in your account.
+              Paste your keys directly in the API Keys tab — no sign-in required.
             </div>
           </div>
           <Link

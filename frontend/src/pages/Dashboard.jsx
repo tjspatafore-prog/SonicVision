@@ -129,7 +129,7 @@ export default function Dashboard() {
               data-testid="hero-account-keys-link"
               className="inline-flex items-center gap-2 px-4 py-3 rounded border border-zinc-700 hover:border-amber-500/60 text-zinc-200 hover:text-amber-400 text-sm transition-colors"
             >
-              <KeyRound className="w-4 h-4" /> {user ? "Manage API keys" : "Sign in & add API keys"}
+              <KeyRound className="w-4 h-4" /> API Keys
             </Link>
           </div>
         </div>

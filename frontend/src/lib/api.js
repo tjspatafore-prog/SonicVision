@@ -4,6 +4,62 @@ const BACKEND_URL = (import.meta.env.VITE_BACKEND_URL || "").replace(/\/$/, "");
 export const API = `${BACKEND_URL}/api`;
 export const api = axios.create({ baseURL: API, withCredentials: true });
 
+const BROWSER_KEYS_STORAGE = "sonicvision_api_keys";
+const HEADER_MAP = {
+  google: "X-Key-Google",
+  openai: "X-Key-Openai",
+  xai: "X-Key-Xai",
+  anthropic: "X-Key-Anthropic",
+  deepgram: "X-Key-Deepgram",
+};
+
+export function getStoredBrowserKeys() {
+  try {
+    const raw = localStorage.getItem(BROWSER_KEYS_STORAGE);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveStoredBrowserKeys(partial) {
+  const next = { ...getStoredBrowserKeys() };
+  Object.entries(partial || {}).forEach(([k, v]) => {
+    if (v === "") delete next[k];
+    else if (typeof v === "string" && v.trim()) next[k] = v.trim();
+  });
+  try {
+    localStorage.setItem(BROWSER_KEYS_STORAGE, JSON.stringify(next));
+  } catch {
+    // ignore storage quota issues
+  }
+  return next;
+}
+
+export function removeStoredBrowserKey(provider) {
+  const next = { ...getStoredBrowserKeys() };
+  delete next[provider];
+  try {
+    localStorage.setItem(BROWSER_KEYS_STORAGE, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+api.interceptors.request.use((config) => {
+  const stored = getStoredBrowserKeys();
+  config.headers = config.headers || {};
+  Object.entries(HEADER_MAP).forEach(([provider, headerName]) => {
+    const val = stored[provider];
+    if (val && typeof val === "string" && val.trim()) {
+      config.headers[headerName] = val.trim();
+    }
+  });
+  return config;
+});
+
 const DIRECT_UPLOAD_LIMIT = 3.5 * 1024 * 1024; // stay safely under Vercel's 4.5 MB limit
 const CHUNK_SIZE = 3 * 1024 * 1024;
 
@@ -160,3 +216,15 @@ export const testAccountKey = (provider, apiKey) =>
     .then((r) => r.data);
 export const claimGuestProjects = () =>
   api.post("/account/claim-projects").then((r) => r.data);
+
+// Public Direct API Keys Settings (no sign-in required)
+export const getPublicKeys = () =>
+  api.get("/settings/keys").then((r) => r.data);
+export const savePublicKeys = (keys) =>
+  api.put("/settings/keys", { keys }).then((r) => r.data);
+export const deletePublicKey = (provider) =>
+  api.delete(`/settings/keys/${provider}`).then((r) => r.data);
+export const testPublicKey = (provider, apiKey) =>
+  api
+    .post("/settings/keys/test", { provider, api_key: apiKey || null })
+    .then((r) => r.data);
