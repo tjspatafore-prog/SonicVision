@@ -64,21 +64,33 @@ class ProjectStore:
             self._db = self._client[_db_name()]
         return self._db
 
-    def _read_json_unlocked(self) -> Dict[str, Dict[str, Any]]:
-        if not self._json_path.exists():
+    def _users_path(self) -> Path:
+        return self._json_path.parent / "_users.json"
+
+    def _sessions_path(self) -> Path:
+        return self._json_path.parent / "_sessions.json"
+
+    def _read_map_unlocked(self, path: Path) -> Dict[str, Dict[str, Any]]:
+        if not path.exists():
             return {}
         try:
-            data = json.loads(self._json_path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
         except Exception as exc:
-            logger.warning("Failed reading local JSON store: %s", exc)
+            logger.warning("Failed reading local JSON store (%s): %s", path.name, exc)
             return {}
 
-    def _write_json_unlocked(self, docs: Dict[str, Dict[str, Any]]) -> None:
-        self._json_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._json_path.with_suffix(".json.tmp")
+    def _write_map_unlocked(self, path: Path, docs: Dict[str, Dict[str, Any]]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(docs, indent=2), encoding="utf-8")
-        tmp.replace(self._json_path)
+        tmp.replace(path)
+
+    def _read_json_unlocked(self) -> Dict[str, Dict[str, Any]]:
+        return self._read_map_unlocked(self._json_path)
+
+    def _write_json_unlocked(self, docs: Dict[str, Dict[str, Any]]) -> None:
+        self._write_map_unlocked(self._json_path, docs)
 
     async def get(self, project_id: str) -> Optional[Dict[str, Any]]:
         db = self._ensure_client()
@@ -96,14 +108,51 @@ class ProjectStore:
             doc = self._read_json_unlocked().get(project_id)
             return doc.get("status") if doc else None
 
-    async def list(self, limit: int = 200) -> List[Dict[str, Any]]:
+    async def list(
+        self,
+        limit: int = 200,
+        user_id: Optional[str] = None,
+        filter_by_user: bool = False,
+    ) -> List[Dict[str, Any]]:
         db = self._ensure_client()
         if db is not None:
-            return await db.projects.find({}, {"_id": 0}).sort("created_at", -1).to_list(limit)
+            query: Dict[str, Any] = {}
+            if filter_by_user:
+                if user_id:
+                    query["user_id"] = user_id
+                else:
+                    query["$or"] = [{"user_id": None}, {"user_id": {"$exists": False}}]
+            return await db.projects.find(query, {"_id": 0}).sort("created_at", -1).to_list(limit)
         async with self._lock:
             docs = list(self._read_json_unlocked().values())
+            if filter_by_user:
+                if user_id:
+                    docs = [d for d in docs if d.get("user_id") == user_id]
+                else:
+                    docs = [d for d in docs if not d.get("user_id")]
             docs.sort(key=lambda d: d.get("created_at", ""), reverse=True)
             return docs[:limit]
+
+    async def claim_unowned_projects(self, user_id: str) -> int:
+        db = self._ensure_client()
+        now = datetime.now(timezone.utc).isoformat()
+        if db is not None:
+            res = await db.projects.update_many(
+                {"$or": [{"user_id": None}, {"user_id": {"$exists": False}}]},
+                {"$set": {"user_id": user_id, "updated_at": now}},
+            )
+            return int(res.modified_count)
+        async with self._lock:
+            docs = self._read_json_unlocked()
+            count = 0
+            for d in docs.values():
+                if not d.get("user_id"):
+                    d["user_id"] = user_id
+                    d["updated_at"] = now
+                    count += 1
+            if count:
+                self._write_json_unlocked(docs)
+            return count
 
     async def save(self, doc: Dict[str, Any]) -> None:
         doc["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -179,6 +228,86 @@ class ProjectStore:
             return
         path = storage.scratch_root() / "_uploads" / f"{upload_id}.meta.json"
         path.unlink(missing_ok=True)
+
+    # ---------- Users & Sessions ----------
+    async def create_user(self, user_doc: Dict[str, Any]) -> None:
+        db = self._ensure_client()
+        if db is not None:
+            await db.users.insert_one(dict(user_doc))
+            return
+        async with self._lock:
+            users = self._read_map_unlocked(self._users_path())
+            users[user_doc["id"]] = user_doc
+            self._write_map_unlocked(self._users_path(), users)
+
+    async def get_user_by_id(self, user_id: str) -> Optional[Dict[str, Any]]:
+        db = self._ensure_client()
+        if db is not None:
+            return await db.users.find_one({"id": user_id}, {"_id": 0})
+        async with self._lock:
+            return self._read_map_unlocked(self._users_path()).get(user_id)
+
+    async def get_user_by_email(self, email_lower: str) -> Optional[Dict[str, Any]]:
+        target = (email_lower or "").strip().lower()
+        db = self._ensure_client()
+        if db is not None:
+            return await db.users.find_one({"email": target}, {"_id": 0})
+        async with self._lock:
+            for u in self._read_map_unlocked(self._users_path()).values():
+                if (u.get("email") or "").lower() == target:
+                    return u
+            return None
+
+    async def update_user_fields(self, user_id: str, **fields: Any) -> None:
+        fields["updated_at"] = datetime.now(timezone.utc).isoformat()
+        db = self._ensure_client()
+        if db is not None:
+            await db.users.update_one({"id": user_id}, {"$set": fields})
+            return
+        async with self._lock:
+            users = self._read_map_unlocked(self._users_path())
+            if user_id in users:
+                users[user_id].update(fields)
+                self._write_map_unlocked(self._users_path(), users)
+
+    async def create_session(self, session_doc: Dict[str, Any]) -> None:
+        db = self._ensure_client()
+        if db is not None:
+            await db.sessions.insert_one(dict(session_doc))
+            return
+        async with self._lock:
+            sessions = self._read_map_unlocked(self._sessions_path())
+            sessions[session_doc["token_hash"]] = session_doc
+            self._write_map_unlocked(self._sessions_path(), sessions)
+
+    async def get_session_by_hash(self, token_hash: str) -> Optional[Dict[str, Any]]:
+        db = self._ensure_client()
+        if db is not None:
+            return await db.sessions.find_one({"token_hash": token_hash}, {"_id": 0})
+        async with self._lock:
+            return self._read_map_unlocked(self._sessions_path()).get(token_hash)
+
+    async def delete_session_by_hash(self, token_hash: str) -> None:
+        db = self._ensure_client()
+        if db is not None:
+            await db.sessions.delete_one({"token_hash": token_hash})
+            return
+        async with self._lock:
+            sessions = self._read_map_unlocked(self._sessions_path())
+            if token_hash in sessions:
+                del sessions[token_hash]
+                self._write_map_unlocked(self._sessions_path(), sessions)
+
+    async def delete_user_sessions(self, user_id: str) -> None:
+        db = self._ensure_client()
+        if db is not None:
+            await db.sessions.delete_many({"user_id": user_id})
+            return
+        async with self._lock:
+            sessions = self._read_map_unlocked(self._sessions_path())
+            filtered = {k: v for k, v in sessions.items() if v.get("user_id") != user_id}
+            if len(filtered) != len(sessions):
+                self._write_map_unlocked(self._sessions_path(), filtered)
 
     async def close(self) -> None:
         if self._client is not None:

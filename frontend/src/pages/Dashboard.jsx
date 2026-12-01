@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { useAuth } from "@/context/AuthContext";
 import { listProjects, deleteProject, fileUrl } from "@/lib/api";
 import { toast } from "sonner";
-import { Plus, Film, Loader2, Trash2, Music, AlertCircle, Ban, Search } from "lucide-react";
+import { Plus, Film, Loader2, Trash2, Music, AlertCircle, Ban, Search, KeyRound } from "lucide-react";
 
 function statusMeta(s) {
   const map = {
@@ -29,6 +30,7 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   const navigate = useNavigate();
+  const { user } = useAuth();
 
   const refresh = async () => {
     try {
@@ -42,8 +44,9 @@ export default function Dashboard() {
   };
 
   useEffect(() => {
+    setLoading(true);
     refresh();
-  }, []);
+  }, [user?.id]);
 
   // Smart polling: only poll while at least one project is actively processing
   const hasActive = useMemo(
@@ -112,14 +115,23 @@ export default function Dashboard() {
             Upload audio or paste a link. We align every word, direct unique artwork per lyric,
             and render natively with FFmpeg — zero drift.
           </p>
-          <button
-            type="button"
-            onClick={() => navigate("/new")}
-            data-testid="hero-new-project-btn"
-            className="self-start inline-flex items-center gap-2 px-5 py-3 rounded bg-amber-500 hover:bg-amber-400 text-black font-medium transition-colors"
-          >
-            <Plus className="w-4 h-4" /> Start a new video
-          </button>
+          <div className="flex items-center gap-3 flex-wrap">
+            <button
+              type="button"
+              onClick={() => navigate("/new")}
+              data-testid="hero-new-project-btn"
+              className="inline-flex items-center gap-2 px-5 py-3 rounded bg-amber-500 hover:bg-amber-400 text-black font-medium transition-colors"
+            >
+              <Plus className="w-4 h-4" /> Start a new video
+            </button>
+            <Link
+              to="/settings"
+              data-testid="hero-account-keys-link"
+              className="inline-flex items-center gap-2 px-4 py-3 rounded border border-zinc-700 hover:border-amber-500/60 text-zinc-200 hover:text-amber-400 text-sm transition-colors"
+            >
+              <KeyRound className="w-4 h-4" /> {user ? "Manage API keys" : "Sign in & add API keys"}
+            </Link>
+          </div>
         </div>
       </section>
 

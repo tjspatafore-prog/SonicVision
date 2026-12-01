@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
+import hashlib
 import io
 import json
 import logging
@@ -22,8 +25,44 @@ import httpx
 
 logger = logging.getLogger("sonicvision.providers")
 
+_ENV_TO_PROVIDER: Dict[str, str] = {
+    "GOOGLE_AI_API_KEY": "google",
+    "OPENAI_API_KEY": "openai",
+    "ANTHROPIC_API_KEY": "anthropic",
+    "XAI_API_KEY": "xai",
+    "DEEPGRAM_API_KEY": "deepgram",
+}
+
+_request_api_keys: ContextVar[Optional[Dict[str, str]]] = ContextVar(
+    "request_api_keys", default=None
+)
+
+
+def set_request_keys(keys: Optional[Dict[str, str]]) -> Token:
+    return _request_api_keys.set(dict(keys) if keys else None)
+
+
+def reset_request_keys(token: Token) -> None:
+    _request_api_keys.reset(token)
+
+
+@contextmanager
+def use_keys(keys: Optional[Dict[str, str]]):
+    tok = set_request_keys(keys)
+    try:
+        yield
+    finally:
+        reset_request_keys(tok)
+
 
 def _env(name: str, default: str = "") -> str:
+    provider = _ENV_TO_PROVIDER.get(name)
+    if provider:
+        ctx_keys = _request_api_keys.get()
+        if ctx_keys:
+            user_val = (ctx_keys.get(provider) or "").strip()
+            if user_val:
+                return user_val
     return (os.environ.get(name) or default).strip()
 
 
@@ -81,6 +120,20 @@ def keys_present() -> Dict[str, bool]:
         "xai": bool(_env("XAI_API_KEY")),
         "deepgram": bool(_env("DEEPGRAM_API_KEY")),
     }
+
+
+def key_sources() -> Dict[str, str]:
+    """Return 'account' | 'server' | 'none' for each provider in the current request context."""
+    ctx_keys = _request_api_keys.get() or {}
+    sources: Dict[str, str] = {}
+    for env_name, provider in _ENV_TO_PROVIDER.items():
+        if (ctx_keys.get(provider) or "").strip():
+            sources[provider] = "account"
+        elif (os.environ.get(env_name) or "").strip():
+            sources[provider] = "server"
+        else:
+            sources[provider] = "none"
+    return sources
 
 
 # Rough per-image prices (USD) used ONLY for the UI cost estimate.
@@ -153,6 +206,7 @@ def status() -> Dict[str, Any]:
         ]
     return {
         "keys": keys_present(),
+        "sources": key_sources(),
         "models": models(),
         "image_providers": table_view(IMAGE_PROVIDERS),
         "prompt_providers": table_view(PROMPT_PROVIDERS),
@@ -165,44 +219,91 @@ def status() -> Dict[str, Any]:
     }
 
 
-# ---------- Shared clients ----------
-_gemini_client = None
-_openai_client = None
-_xai_client = None
+# ---------- Bounded per-key client cache (safe across concurrent users) ----------
+_client_cache: Dict[tuple[str, str], Any] = {}
+_MAX_CACHED_CLIENTS = 32
+
+
+def _cache_get_or_create(vendor: str, key: str, factory):
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    cache_key = (vendor, digest)
+    if cache_key in _client_cache:
+        return _client_cache[cache_key]
+    if len(_client_cache) >= _MAX_CACHED_CLIENTS:
+        oldest = next(iter(_client_cache))
+        _client_cache.pop(oldest, None)
+    client = factory(key)
+    _client_cache[cache_key] = client
+    return client
 
 
 def gemini_client():
-    global _gemini_client
-    if _gemini_client is None:
-        from google import genai
-        key = _env("GOOGLE_AI_API_KEY")
-        if not key:
-            raise RuntimeError("GOOGLE_AI_API_KEY is not set in backend/.env")
-        _gemini_client = genai.Client(api_key=key)
-    return _gemini_client
+    from google import genai
+    key = _env("GOOGLE_AI_API_KEY")
+    if not key:
+        raise RuntimeError("GOOGLE_AI_API_KEY is not set. Add it in Account Settings or backend/.env.")
+    return _cache_get_or_create("google", key, lambda k: genai.Client(api_key=k))
 
 
 def openai_client():
-    global _openai_client
-    if _openai_client is None:
-        from openai import AsyncOpenAI
-        key = _env("OPENAI_API_KEY")
-        if not key:
-            raise RuntimeError("OPENAI_API_KEY is not set in backend/.env")
-        _openai_client = AsyncOpenAI(api_key=key)
-    return _openai_client
+    from openai import AsyncOpenAI
+    key = _env("OPENAI_API_KEY")
+    if not key:
+        raise RuntimeError("OPENAI_API_KEY is not set. Add it in Account Settings or backend/.env.")
+    return _cache_get_or_create("openai", key, lambda k: AsyncOpenAI(api_key=k))
 
 
 def xai_client():
     """xAI's API is OpenAI-compatible — reuse the OpenAI SDK with a different base URL."""
-    global _xai_client
-    if _xai_client is None:
-        from openai import AsyncOpenAI
-        key = _env("XAI_API_KEY")
-        if not key:
-            raise RuntimeError("XAI_API_KEY is not set in backend/.env")
-        _xai_client = AsyncOpenAI(api_key=key, base_url="https://api.x.ai/v1")
-    return _xai_client
+    from openai import AsyncOpenAI
+    key = _env("XAI_API_KEY")
+    if not key:
+        raise RuntimeError("XAI_API_KEY is not set. Add it in Account Settings or backend/.env.")
+    return _cache_get_or_create(
+        "xai", key, lambda k: AsyncOpenAI(api_key=k, base_url="https://api.x.ai/v1")
+    )
+
+
+async def test_provider_key(provider: str, raw_key: str) -> Dict[str, Any]:
+    """Validate an API key with a lightweight vendor endpoint without logging or echoing it."""
+    key = (raw_key or "").strip()
+    if not key:
+        return {"ok": False, "message": "API key is empty."}
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            if provider == "google":
+                r = await client.get(
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    params={"key": key, "pageSize": 1},
+                )
+            elif provider == "openai":
+                r = await client.get(
+                    "https://api.openai.com/v1/models",
+                    headers={"Authorization": f"Bearer {key}"},
+                )
+            elif provider == "xai":
+                r = await client.get(
+                    "https://api.x.ai/v1/models",
+                    headers={"Authorization": f"Bearer {key}"},
+                )
+            elif provider == "anthropic":
+                r = await client.get(
+                    "https://api.anthropic.com/v1/models",
+                    headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
+                )
+            elif provider == "deepgram":
+                r = await client.get(
+                    "https://api.deepgram.com/v1/projects",
+                    headers={"Authorization": f"Token {key}"},
+                )
+            else:
+                return {"ok": False, "message": f"Unknown provider: {provider}"}
+
+        if r.status_code < 300:
+            return {"ok": True, "message": "Key verified successfully."}
+        return {"ok": False, "message": f"Rejected by provider (HTTP {r.status_code})."}
+    except Exception as exc:
+        return {"ok": False, "message": f"Connection failed: {str(exc)[:120]}"}
 
 
 # ---------- Retry helper ----------

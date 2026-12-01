@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
+import { useAuth } from "@/context/AuthContext";
 import {
   createProjectWithUpload,
   createProjectFromUrl,
@@ -18,6 +19,7 @@ import {
   Link2,
   Repeat,
   Calculator,
+  KeyRound,
 } from "lucide-react";
 
 const IMAGE_COSTS = {
@@ -56,6 +58,7 @@ export default function NewProject() {
   const [uploadPct, setUploadPct] = useState(0);
   const inputRef = useRef(null);
   const navigate = useNavigate();
+  const { user } = useAuth();
 
   useEffect(() => {
     getProviders()
@@ -65,7 +68,7 @@ export default function NewProject() {
         if (data.defaults?.prompt_provider) setPromptProvider(data.defaults.prompt_provider);
       })
       .catch(() => {});
-  }, []);
+  }, [user?.id]);
 
   const handleFile = (f) => {
     const allowed = [".mp3", ".wav", ".mp4", ".m4a", ".webm"];
@@ -190,6 +193,11 @@ export default function NewProject() {
     !submitting &&
     (source === "upload" ? Boolean(file && name.trim()) : Boolean(url.trim()));
 
+  const hasGoogleKey = providersData ? Boolean(providersData.keys?.google) : true;
+  const hasAnyImageKey = providersData
+    ? Boolean(providersData.keys?.openai || providersData.keys?.xai || providersData.keys?.google)
+    : true;
+
   return (
     <div className="max-w-3xl mx-auto px-6 py-12">
       <span className="label-tracking text-amber-500">Step 01</span>
@@ -199,10 +207,33 @@ export default function NewProject() {
       >
         Drop your track.
       </h1>
-      <p className="text-sm text-zinc-400 mb-8 max-w-lg leading-relaxed">
+      <p className="text-sm text-zinc-400 mb-6 max-w-lg leading-relaxed">
         Upload an audio file (up to 50 MB) or paste a song URL. We&apos;ll transcribe every lyric,
         paint distinct scenes, and render a frame-accurate video natively with FFmpeg.
       </p>
+
+      {(!hasGoogleKey || !hasAnyImageKey) && (
+        <div
+          data-testid="missing-keys-banner"
+          className="mb-6 p-4 rounded-md border border-amber-500/40 bg-amber-500/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-3">
+            <KeyRound className="w-4 h-4 text-amber-400 mt-0.5 flex-shrink-0" />
+            <div className="text-xs text-amber-200/90 leading-relaxed">
+              {!hasGoogleKey
+                ? "Google AI API key is needed for lyric transcription."
+                : "Add at least one AI image provider key (OpenAI, Grok, or Google) to paint scenes."}{" "}
+              Save your personal API keys directly in your account.
+            </div>
+          </div>
+          <Link
+            to="/settings"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-amber-500 text-black text-xs font-medium hover:bg-amber-400 flex-shrink-0 self-start sm:self-auto"
+          >
+            <KeyRound className="w-3.5 h-3.5" /> Configure Keys
+          </Link>
+        </div>
+      )}
 
       {/* Source mode switcher */}
       <div className="inline-flex rounded-md border border-zinc-800 bg-[#141414] p-1 mb-5">

@@ -4,10 +4,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shutil
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -16,7 +17,7 @@ from dotenv import load_dotenv
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
-from fastapi import APIRouter, BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.cors import CORSMiddleware
@@ -27,6 +28,7 @@ from ai_services import (
     generate_scene_image,
     transcribe_audio,
 )
+import auth_vault
 from db import store
 import providers
 import scenes as scene_builder
@@ -96,6 +98,7 @@ class Scene(BaseModel):
 
 class Project(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: Optional[str] = None
     name: str
     audio_filename: str
     audio_duration: float = 0.0
@@ -190,7 +193,131 @@ class UrlImportBody(BaseModel):
     auto_run: bool = False
 
 
-# ---------- Helpers ----------
+class RegisterBody(BaseModel):
+    email: str
+    password: str
+    name: str = ""
+
+
+class LoginBody(BaseModel):
+    email: str
+    password: str
+
+
+class KeysUpdateBody(BaseModel):
+    keys: Dict[str, Optional[str]]
+
+
+class KeyTestBody(BaseModel):
+    provider: str
+    api_key: Optional[str] = None
+
+
+SESSION_COOKIE = "sv_session"
+SESSION_TTL_DAYS = 30
+_PROVIDER_ENV_MAP = {
+    "google": "GOOGLE_AI_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "xai": "XAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "deepgram": "DEEPGRAM_API_KEY",
+}
+
+
+# ---------- Auth & Helpers ----------
+def _public_user(user: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": user["id"],
+        "email": user["email"],
+        "name": user.get("name") or user["email"].split("@")[0],
+        "created_at": user.get("created_at"),
+    }
+
+
+def _current_user(request: Request) -> Optional[Dict[str, Any]]:
+    return getattr(request.state, "user", None)
+
+
+def _require_user(request: Request) -> Dict[str, Any]:
+    user = _current_user(request)
+    if not user:
+        raise HTTPException(401, "Sign in required")
+    return user
+
+
+def _assert_project_access(project: Project, request: Request) -> None:
+    if project.user_id:
+        user = _current_user(request)
+        if not user or user["id"] != project.user_id:
+            raise HTTPException(403, "You do not have access to this project")
+
+
+def _set_session_cookie(response: Response, raw_token: str, request: Request) -> None:
+    is_secure = request.url.scheme == "https" or bool(os.environ.get("VERCEL"))
+    response.set_cookie(
+        key=SESSION_COOKIE,
+        value=raw_token,
+        max_age=SESSION_TTL_DAYS * 86400,
+        httponly=True,
+        samesite="lax",
+        secure=is_secure,
+        path="/",
+    )
+
+
+def _clear_session_cookie(response: Response) -> None:
+    response.delete_cookie(key=SESSION_COOKIE, path="/")
+
+
+def _account_keys_payload(user: Dict[str, Any]) -> Dict[str, Any]:
+    enc = user.get("encrypted_keys") or {}
+    hints = user.get("key_hints") or {}
+    items = []
+    for p in auth_vault.SUPPORTED_KEY_PROVIDERS:
+        in_acct = bool(enc.get(p))
+        srv_env = bool((os.environ.get(_PROVIDER_ENV_MAP[p]) or "").strip())
+        src = "account" if in_acct else ("server" if srv_env else "none")
+        items.append({
+            "provider": p,
+            "configured_in_account": in_acct,
+            "hint": hints.get(p, "") if in_acct else "",
+            "server_fallback": srv_env,
+            "active_source": src,
+        })
+    return {
+        "providers": items,
+        "encryption_secret_configured": auth_vault.has_explicit_secret(),
+    }
+
+
+@app.middleware("http")
+async def attach_user_context(request: Request, call_next):
+    raw_token = request.cookies.get(SESSION_COOKIE)
+    if not raw_token:
+        auth_hdr = request.headers.get("authorization") or ""
+        if auth_hdr.lower().startswith("bearer "):
+            raw_token = auth_hdr[7:].strip()
+
+    user = None
+    decrypted_keys: Optional[Dict[str, str]] = None
+    if raw_token:
+        try:
+            sess = await store.get_session_by_hash(auth_vault.hash_session_token(raw_token))
+            if sess:
+                exp = datetime.fromisoformat(sess["expires_at"])
+                if exp > datetime.now(timezone.utc):
+                    user = await store.get_user_by_id(sess["user_id"])
+                    if user:
+                        decrypted_keys = auth_vault.decrypt_keys(user.get("encrypted_keys") or {})
+        except Exception as exc:
+            logger.debug("Session lookup skipped: %s", exc)
+
+    request.state.user = user
+    tok = providers.set_request_keys(decrypted_keys)
+    try:
+        return await call_next(request)
+    finally:
+        providers.reset_request_keys(tok)
 async def _get_project(project_id: str) -> Project:
     doc = await store.get(project_id)
     if not doc:
@@ -585,22 +712,33 @@ async def _step_render_impl(project_id: str) -> Project:
 
 async def _run_pipeline(project_id: str) -> None:
     """Optional background full-pipeline runner for auto_run callers."""
+    keys: Optional[Dict[str, str]] = None
     try:
-        await _step_transcribe_impl(project_id)
-        while True:
+        proj = await _get_project(project_id)
+        if proj.user_id:
+            owner = await store.get_user_by_id(proj.user_id)
+            if owner:
+                keys = auth_vault.decrypt_keys(owner.get("encrypted_keys") or {})
+    except Exception:
+        keys = None
+
+    with providers.use_keys(keys):
+        try:
+            await _step_transcribe_impl(project_id)
+            while True:
+                if await _is_cancelled(project_id):
+                    return
+                res = await _step_generate_images_impl(project_id, batch_size=6)
+                if res["remaining"] == 0:
+                    break
             if await _is_cancelled(project_id):
                 return
-            res = await _step_generate_images_impl(project_id, batch_size=6)
-            if res["remaining"] == 0:
-                break
-        if await _is_cancelled(project_id):
+            proj = await _get_project(project_id)
+            if proj.status != "failed":
+                await _step_render_impl(project_id)
+        except Exception:
+            # Errors already recorded in DB by each step
             return
-        proj = await _get_project(project_id)
-        if proj.status != "failed":
-            await _step_render_impl(project_id)
-    except Exception:
-        # Errors already recorded in DB by each step
-        return
 
 
 # ---------- Routes ----------
@@ -617,7 +755,151 @@ async def health():
         "storage_mode": "vercel-blob" if storage.is_blob_enabled() else "local",
         "db_mode": store.mode(),
         "keys": providers.keys_present(),
+        "encryption_secret_configured": auth_vault.has_explicit_secret(),
     }
+
+
+# ---------- Auth & Account API Key Vault ----------
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+@api_router.post("/auth/register")
+async def register(body: RegisterBody, request: Request, response: Response):
+    email = (body.email or "").strip().lower()
+    if not _EMAIL_RE.match(email):
+        raise HTTPException(400, "Enter a valid email address")
+    if len(body.password or "") < 8:
+        raise HTTPException(400, "Password must be at least 8 characters")
+
+    existing = await store.get_user_by_email(email)
+    if existing:
+        raise HTTPException(409, "An account with that email already exists")
+
+    now = datetime.now(timezone.utc)
+    user_doc = {
+        "id": str(uuid.uuid4()),
+        "email": email,
+        "name": (body.name or "").strip()[:80] or email.split("@")[0],
+        "password_hash": auth_vault.hash_password(body.password),
+        "encrypted_keys": {},
+        "key_hints": {},
+        "created_at": now.isoformat(),
+        "updated_at": now.isoformat(),
+    }
+    await store.create_user(user_doc)
+
+    raw_token, token_hash = auth_vault.generate_session_token()
+    await store.create_session({
+        "token_hash": token_hash,
+        "user_id": user_doc["id"],
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(days=SESSION_TTL_DAYS)).isoformat(),
+    })
+    _set_session_cookie(response, raw_token, request)
+    return {"user": _public_user(user_doc)}
+
+
+@api_router.post("/auth/login")
+async def login(body: LoginBody, request: Request, response: Response):
+    email = (body.email or "").strip().lower()
+    user = await store.get_user_by_email(email)
+    if not user or not auth_vault.verify_password(body.password or "", user.get("password_hash", "")):
+        raise HTTPException(401, "Invalid email or password")
+
+    now = datetime.now(timezone.utc)
+    raw_token, token_hash = auth_vault.generate_session_token()
+    await store.create_session({
+        "token_hash": token_hash,
+        "user_id": user["id"],
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(days=SESSION_TTL_DAYS)).isoformat(),
+    })
+    _set_session_cookie(response, raw_token, request)
+    return {"user": _public_user(user)}
+
+
+@api_router.post("/auth/logout")
+async def logout(request: Request, response: Response):
+    raw_token = request.cookies.get(SESSION_COOKIE)
+    if raw_token:
+        await store.delete_session_by_hash(auth_vault.hash_session_token(raw_token))
+    _clear_session_cookie(response)
+    return {"ok": True}
+
+
+@api_router.get("/auth/me")
+async def get_me(request: Request):
+    user = _current_user(request)
+    return {"user": _public_user(user) if user else None}
+
+
+@api_router.get("/account/keys")
+async def get_account_keys(request: Request):
+    user = _require_user(request)
+    return _account_keys_payload(user)
+
+
+@api_router.put("/account/keys")
+async def update_account_keys(body: KeysUpdateBody, request: Request):
+    user = _require_user(request)
+    enc = dict(user.get("encrypted_keys") or {})
+    hints = dict(user.get("key_hints") or {})
+
+    for provider, raw_val in (body.keys or {}).items():
+        if provider not in auth_vault.SUPPORTED_KEY_PROVIDERS:
+            raise HTTPException(400, f"Unsupported provider: {provider}")
+        if raw_val is None:
+            continue
+        cleaned = raw_val.strip()
+        if cleaned == "":
+            enc.pop(provider, None)
+            hints.pop(provider, None)
+        else:
+            enc[provider] = auth_vault.encrypt_secret(cleaned)
+            hints[provider] = auth_vault.mask_key(cleaned)
+
+    await store.update_user_fields(user["id"], encrypted_keys=enc, key_hints=hints)
+    user["encrypted_keys"] = enc
+    user["key_hints"] = hints
+    return _account_keys_payload(user)
+
+
+@api_router.delete("/account/keys/{provider}")
+async def delete_account_key(provider: str, request: Request):
+    user = _require_user(request)
+    if provider not in auth_vault.SUPPORTED_KEY_PROVIDERS:
+        raise HTTPException(400, f"Unsupported provider: {provider}")
+    enc = dict(user.get("encrypted_keys") or {})
+    hints = dict(user.get("key_hints") or {})
+    enc.pop(provider, None)
+    hints.pop(provider, None)
+    await store.update_user_fields(user["id"], encrypted_keys=enc, key_hints=hints)
+    user["encrypted_keys"] = enc
+    user["key_hints"] = hints
+    return _account_keys_payload(user)
+
+
+@api_router.post("/account/keys/test")
+async def test_account_key(body: KeyTestBody, request: Request):
+    user = _require_user(request)
+    if body.provider not in auth_vault.SUPPORTED_KEY_PROVIDERS:
+        raise HTTPException(400, f"Unsupported provider: {body.provider}")
+    raw = (body.api_key or "").strip()
+    if not raw:
+        cipher = (user.get("encrypted_keys") or {}).get(body.provider, "")
+        raw = auth_vault.decrypt_secret(cipher)
+    if not raw:
+        return {"ok": False, "message": "No API key provided or saved for this provider."}
+    return await providers.test_provider_key(body.provider, raw)
+
+
+@api_router.post("/account/claim-projects")
+async def claim_guest_projects(request: Request):
+    user = _require_user(request)
+    if os.environ.get("VERCEL"):
+        raise HTTPException(403, "Claiming unowned projects is disabled in hosted mode")
+    claimed = await store.claim_unowned_projects(user["id"])
+    return {"claimed": claimed}
 
 
 @api_router.get("/style-presets")
@@ -676,6 +958,7 @@ async def upload_chunk(upload_id: str, idx: int, request: Request):
 @api_router.post("/projects/from-upload", response_model=Project)
 async def create_project_from_upload(
     body: FromUploadBody,
+    request: Request,
     background_tasks: BackgroundTasks,
 ):
     ext = Path(body.filename or "").suffix.lower()
@@ -715,8 +998,10 @@ async def create_project_from_upload(
         providers.PROMPT_PROVIDERS, body.prompt_provider, fallback=providers.default_prompt_provider()
     )
 
+    user = _current_user(request)
     project = Project(
         id=project_id,
+        user_id=user["id"] if user else None,
         name=(body.name or "Untitled")[:120],
         audio_filename=audio_filename,
         phrase_grouping=max(1, min(2, int(body.phrase_grouping))),
@@ -741,6 +1026,7 @@ async def create_project_from_upload(
 # ---------- Project Creation ----------
 @api_router.post("/projects", response_model=Project)
 async def create_project(
+    request: Request,
     background_tasks: BackgroundTasks,
     audio: UploadFile = File(...),
     name: str = Form(...),
@@ -786,8 +1072,10 @@ async def create_project(
         providers.PROMPT_PROVIDERS, prompt_provider or None, fallback=providers.default_prompt_provider()
     )
 
+    user = _current_user(request)
     project = Project(
         id=project_id,
+        user_id=user["id"] if user else None,
         name=name,
         audio_filename=audio_filename,
         phrase_grouping=max(1, min(2, int(phrase_grouping))),
@@ -855,6 +1143,7 @@ def _download_audio_via_ytdlp(url: str, out_dir: Path) -> Dict[str, str]:
 @api_router.post("/projects/from-url", response_model=Project)
 async def create_project_from_url(
     body: UrlImportBody,
+    request: Request,
     background_tasks: BackgroundTasks,
 ):
     if not body.url or not body.url.strip().lower().startswith(("http://", "https://")):
@@ -887,8 +1176,10 @@ async def create_project_from_url(
         providers.PROMPT_PROVIDERS, body.prompt_provider, fallback=providers.default_prompt_provider()
     )
 
+    user = _current_user(request)
     project = Project(
         id=project_id,
+        user_id=user["id"] if user else None,
         name=(body.name or meta["title"])[:120],
         audio_filename=meta["audio_filename"],
         phrase_grouping=max(1, min(2, int(body.phrase_grouping))),
@@ -912,7 +1203,9 @@ async def create_project_from_url(
 
 # ---------- Step Pipeline Endpoints (Vercel Serverless Safe) ----------
 @api_router.post("/projects/{project_id}/steps/transcribe", response_model=Project)
-async def step_transcribe(project_id: str):
+async def step_transcribe(project_id: str, request: Request):
+    project = await _get_project(project_id)
+    _assert_project_access(project, request)
     try:
         return await _step_transcribe_impl(project_id)
     except HTTPException:
@@ -922,7 +1215,9 @@ async def step_transcribe(project_id: str):
 
 
 @api_router.post("/projects/{project_id}/steps/generate-images")
-async def step_generate_images(project_id: str, batch_size: int = 6):
+async def step_generate_images(project_id: str, request: Request, batch_size: int = 6):
+    project = await _get_project(project_id)
+    _assert_project_access(project, request)
     try:
         return await _step_generate_images_impl(project_id, batch_size=batch_size)
     except HTTPException:
@@ -932,7 +1227,9 @@ async def step_generate_images(project_id: str, batch_size: int = 6):
 
 
 @api_router.post("/projects/{project_id}/steps/render", response_model=Project)
-async def step_render(project_id: str):
+async def step_render(project_id: str, request: Request):
+    project = await _get_project(project_id)
+    _assert_project_access(project, request)
     try:
         return await _step_render_impl(project_id)
     except HTTPException:
@@ -942,8 +1239,9 @@ async def step_render(project_id: str):
 
 
 @api_router.post("/projects/{project_id}/scenes/retry-failed", response_model=Project)
-async def retry_failed_scenes(project_id: str):
+async def retry_failed_scenes(project_id: str, request: Request):
     project = await _get_project(project_id)
+    _assert_project_access(project, request)
     changed = False
     for s in project.scenes:
         if s.image_status == "failed":
@@ -958,28 +1256,32 @@ async def retry_failed_scenes(project_id: str):
 
 # ---------- Project CRUD & Editing ----------
 @api_router.get("/projects", response_model=List[Project])
-async def list_projects():
-    docs = await store.list(limit=200)
+async def list_projects(request: Request):
+    user = _current_user(request)
+    docs = await store.list(limit=200, user_id=user["id"] if user else None, filter_by_user=True)
     return [Project(**d) for d in docs]
 
 
 @api_router.get("/projects/{project_id}", response_model=Project)
-async def get_project(project_id: str):
-    return await _get_project(project_id)
+async def get_project(project_id: str, request: Request):
+    project = await _get_project(project_id)
+    _assert_project_access(project, request)
+    return project
 
 
 @api_router.delete("/projects/{project_id}")
-async def delete_project(project_id: str):
-    doc = await store.get(project_id)
-    file_urls = (doc or {}).get("file_urls") or {}
-    await storage.delete_project_files(project_id, file_urls)
+async def delete_project(project_id: str, request: Request):
+    project = await _get_project(project_id)
+    _assert_project_access(project, request)
+    await storage.delete_project_files(project_id, project.file_urls or {})
     await store.delete(project_id)
     return {"ok": True}
 
 
 @api_router.post("/projects/{project_id}/cancel", response_model=Project)
-async def cancel_project(project_id: str):
+async def cancel_project(project_id: str, request: Request):
     project = await _get_project(project_id)
+    _assert_project_access(project, request)
     if project.status in ("completed", "failed", "cancelled"):
         return project
     await _update_fields(project_id, status="cancelled", error_message="Cancelled by user")
@@ -988,8 +1290,9 @@ async def cancel_project(project_id: str):
 
 
 @api_router.post("/projects/{project_id}/scenes/{idx}/regenerate-image", response_model=Project)
-async def regenerate_scene_image(project_id: str, idx: int, image_idx: int = 0):
+async def regenerate_scene_image(project_id: str, idx: int, request: Request, image_idx: int = 0):
     project = await _get_project(project_id)
+    _assert_project_access(project, request)
     pdir = storage.project_dir(project_id)
     if idx < 0 or idx >= len(project.scenes):
         raise HTTPException(404, "Scene not found")
@@ -1036,8 +1339,9 @@ async def regenerate_scene_image(project_id: str, idx: int, image_idx: int = 0):
 
 
 @api_router.patch("/projects/{project_id}/scenes/{idx}", response_model=Project)
-async def update_scene(project_id: str, idx: int, body: SceneUpdate):
+async def update_scene(project_id: str, idx: int, body: SceneUpdate, request: Request):
     project = await _get_project(project_id)
+    _assert_project_access(project, request)
     if idx < 0 or idx >= len(project.scenes):
         raise HTTPException(404, "Scene not found")
 
@@ -1075,8 +1379,9 @@ async def update_scene(project_id: str, idx: int, body: SceneUpdate):
 
 
 @api_router.put("/projects/{project_id}/overlay", response_model=Project)
-async def update_overlay(project_id: str, body: OverlayUpdate):
+async def update_overlay(project_id: str, body: OverlayUpdate, request: Request):
     project = await _get_project(project_id)
+    _assert_project_access(project, request)
     overlay = dict(project.overlay_style)
     for key, value in body.model_dump(exclude_none=True).items():
         overlay[key] = value
@@ -1086,16 +1391,18 @@ async def update_overlay(project_id: str, body: OverlayUpdate):
 
 
 @api_router.put("/projects/{project_id}/burn-subtitles", response_model=Project)
-async def update_burn_subtitles(project_id: str, body: BurnUpdate):
+async def update_burn_subtitles(project_id: str, body: BurnUpdate, request: Request):
     project = await _get_project(project_id)
+    _assert_project_access(project, request)
     project.burn_subtitles = bool(body.burn_subtitles)
     await _save_project(project)
     return project
 
 
 @api_router.post("/projects/{project_id}/render", response_model=Project)
-async def trigger_render(project_id: str):
+async def trigger_render(project_id: str, request: Request):
     project = await _get_project(project_id)
+    _assert_project_access(project, request)
     if project.status in ("transcribing", "generating_images"):
         raise HTTPException(409, "Project is still preparing scenes")
     try:
@@ -1108,8 +1415,9 @@ async def trigger_render(project_id: str):
 
 # ---------- Teaser ----------
 @api_router.post("/projects/{project_id}/teaser", response_model=Project)
-async def trigger_teaser(project_id: str):
+async def trigger_teaser(project_id: str, request: Request):
     project = await _get_project(project_id)
+    _assert_project_access(project, request)
     if not project.video_filename:
         raise HTTPException(409, "Main video must be rendered first")
 
@@ -1149,8 +1457,9 @@ async def trigger_teaser(project_id: str):
 
 # ---------- Media Serving & Downloads ----------
 @api_router.get("/projects/{project_id}/srt")
-async def download_srt(project_id: str):
+async def download_srt(project_id: str, request: Request):
     project = await _get_project(project_id)
+    _assert_project_access(project, request)
     if not project.srt_filename:
         raise HTTPException(404, "SRT not yet generated")
     blob_url = project.file_urls.get(project.srt_filename)
@@ -1163,8 +1472,9 @@ async def download_srt(project_id: str):
 
 
 @api_router.get("/projects/{project_id}/video")
-async def download_video(project_id: str):
+async def download_video(project_id: str, request: Request):
     project = await _get_project(project_id)
+    _assert_project_access(project, request)
     if not project.video_filename:
         raise HTTPException(404, "Video not yet generated")
     blob_url = project.file_urls.get(project.video_filename)
@@ -1177,8 +1487,9 @@ async def download_video(project_id: str):
 
 
 @api_router.get("/projects/{project_id}/preview-video")
-async def preview_video(project_id: str):
+async def preview_video(project_id: str, request: Request):
     project = await _get_project(project_id)
+    _assert_project_access(project, request)
     fname = project.clean_video_filename or project.video_filename
     if not fname:
         raise HTTPException(404, "Video not yet generated")
@@ -1195,11 +1506,12 @@ async def preview_video(project_id: str):
 
 
 @api_router.get("/projects/{project_id}/teaser/{ratio}")
-async def download_teaser(project_id: str, ratio: str):
+async def download_teaser(project_id: str, ratio: str, request: Request):
     if ratio not in ("9-16", "1-1"):
         raise HTTPException(400, "ratio must be '9-16' or '1-1'")
     key = "9:16" if ratio == "9-16" else "1:1"
     project = await _get_project(project_id)
+    _assert_project_access(project, request)
     fname = project.teaser_files.get(key)
     if not fname:
         raise HTTPException(404, "Teaser not yet generated")
@@ -1213,8 +1525,9 @@ async def download_teaser(project_id: str, ratio: str):
 
 
 @api_router.get("/projects/{project_id}/audio")
-async def download_audio(project_id: str):
+async def download_audio(project_id: str, request: Request):
     project = await _get_project(project_id)
+    _assert_project_access(project, request)
     blob_url = project.file_urls.get(project.audio_filename)
     if blob_url:
         return RedirectResponse(url=blob_url, status_code=302)
@@ -1225,14 +1538,14 @@ async def download_audio(project_id: str):
 
 
 @api_router.get("/files/{project_id}/{filename}")
-async def serve_file(project_id: str, filename: str):
+async def serve_file(project_id: str, filename: str, request: Request):
     if "/" in filename or ".." in filename:
         raise HTTPException(400, "Invalid filename")
-    doc = await store.get(project_id)
-    if doc:
-        blob_url = (doc.get("file_urls") or {}).get(filename)
-        if blob_url:
-            return RedirectResponse(url=blob_url, status_code=302)
+    project = await _get_project(project_id)
+    _assert_project_access(project, request)
+    blob_url = (project.file_urls or {}).get(filename)
+    if blob_url:
+        return RedirectResponse(url=blob_url, status_code=302)
     path = storage.project_dir(project_id) / filename
     if not path.exists():
         raise HTTPException(404, "File not found")
@@ -1240,10 +1553,21 @@ async def serve_file(project_id: str, filename: str):
 
 
 app.include_router(api_router)
-app.add_middleware(
-    CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+_raw_cors = (os.environ.get("CORS_ORIGINS") or "*").strip()
+if _raw_cors == "*":
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[],
+        allow_origin_regex=".*",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+else:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[o.strip() for o in _raw_cors.split(",") if o.strip()],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )

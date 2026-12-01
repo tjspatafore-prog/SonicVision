@@ -2,7 +2,7 @@ import axios from "axios";
 
 const BACKEND_URL = (import.meta.env.VITE_BACKEND_URL || "").replace(/\/$/, "");
 export const API = `${BACKEND_URL}/api`;
-export const api = axios.create({ baseURL: API });
+export const api = axios.create({ baseURL: API, withCredentials: true });
 
 const DIRECT_UPLOAD_LIMIT = 3.5 * 1024 * 1024; // stay safely under Vercel's 4.5 MB limit
 const CHUNK_SIZE = 3 * 1024 * 1024;
@@ -138,3 +138,25 @@ export const triggerTeaser = (projectId) =>
 
 export const listFonts = () => api.get("/fonts").then((r) => r.data);
 export const getProviders = () => api.get("/providers").then((r) => r.data);
+
+// Auth & Account API Keys
+export const getMe = () => api.get("/auth/me").then((r) => r.data);
+export const registerAccount = (body) =>
+  api.post("/auth/register", body).then((r) => r.data);
+export const loginAccount = (body) =>
+  api.post("/auth/login", body).then((r) => r.data);
+export const logoutAccount = () =>
+  api.post("/auth/logout").then((r) => r.data);
+
+export const getAccountKeys = () =>
+  api.get("/account/keys").then((r) => r.data);
+export const saveAccountKeys = (keys) =>
+  api.put("/account/keys", { keys }).then((r) => r.data);
+export const deleteAccountKey = (provider) =>
+  api.delete(`/account/keys/${provider}`).then((r) => r.data);
+export const testAccountKey = (provider, apiKey) =>
+  api
+    .post("/account/keys/test", { provider, api_key: apiKey || null })
+    .then((r) => r.data);
+export const claimGuestProjects = () =>
+  api.post("/account/claim-projects").then((r) => r.data);

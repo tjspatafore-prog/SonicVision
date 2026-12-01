@@ -8,6 +8,7 @@ Turn any song (MP3/WAV/M4A/WEBM upload or YouTube/SoundCloud/Suno URL) into a fr
 - **Backend (`backend/`)**: FastAPI + Native FFmpeg (`zoompan` Ken Burns, drift-free `xfade`, `libass` subtitle burning) + Gemini / Deepgram / Whisper / OpenAI / Claude / Grok
 - **Cloud-ready (`vercel.json`)**:
   - Deployed together via **Vercel Services** (Vite static SPA + Dockerized FastAPI container with full FFmpeg/`libass`)
+  - **Per-User Accounts & Encrypted API Key Vault** (`/settings`): Everyone can create an account, sign in, and save their own encrypted provider API keys directly in the app
   - **Vercel Blob** for persistent media storage & byte-range video streaming
   - **Chunked Uploads** (≤ 3 MB slices) to bypass serverless payload limits
   - **Step-based Resumable Pipeline** (`/steps/transcribe` -> `/steps/generate-images` -> `/steps/render`)
@@ -48,8 +49,7 @@ On Windows, you can also run `./start.ps1` to launch both servers in one step.
 3. In your Vercel project dashboard, add Storage integrations from the **Vercel Marketplace**:
    - **Vercel Blob** (automatically injects `BLOB_READ_WRITE_TOKEN`)
    - **MongoDB Atlas** (automatically injects `MONGODB_URI`)
-4. Add your AI API keys in **Project Settings -> Environment Variables**:
-   - `GOOGLE_AI_API_KEY` (required for lyric transcription & optional Gemini image/prompt generation)
-   - `OPENAI_API_KEY` (OpenAI GPT Image + ChatGPT Art Director + Whisper timing fallback)
-   - Optional: `XAI_API_KEY` (Grok Imagine), `ANTHROPIC_API_KEY` (Claude Art Director), `DEEPGRAM_API_KEY` (Deepgram Nova-3 acoustic word alignment)
+4. Add environment variables in **Project Settings -> Environment Variables**:
+   - `APP_SECRET_KEY`: Random 32+ character secret used to encrypt per-user API keys at rest
+   - Optional server-default AI keys (`GOOGLE_AI_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPGRAM_API_KEY`) — or users can simply sign in and save their own keys in the **Account & Keys** tab!
 5. Deploy! Note: long songs generate images in small batches; Vercel **Pro** (800s max duration) is recommended if you render high-resolution 1080p full-length videos, while shorter tracks work within Hobby's 300s limit.
