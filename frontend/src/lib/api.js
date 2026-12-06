@@ -66,6 +66,9 @@ const CHUNK_SIZE = 3 * 1024 * 1024;
 export const fileUrl = (projectId, filename) =>
   `${API}/files/${projectId}/${filename}`;
 
+export const projectFileUrl = (project, filename) =>
+  (project?.file_urls && project.file_urls[filename]) || fileUrl(project.id, filename);
+
 export const audioUrl = (projectId) =>
   `${API}/projects/${projectId}/audio`;
 
@@ -152,7 +155,7 @@ export const deleteProject = (id) =>
 export const runStepTranscribe = (projectId) =>
   api.post(`/projects/${projectId}/steps/transcribe`, null, { timeout: 180000 }).then((r) => r.data);
 
-export const runStepGenerateImages = (projectId, batchSize = 2) =>
+export const runStepGenerateImages = (projectId, batchSize = 4) =>
   api
     .post(`/projects/${projectId}/steps/generate-images`, null, {
       params: { batch_size: batchSize },

@@ -505,7 +505,7 @@ async def _step_transcribe_impl(project_id: str) -> Project:
         raise
 
 
-async def _step_generate_images_impl(project_id: str, batch_size: int = 2) -> Dict[str, Any]:
+async def _step_generate_images_impl(project_id: str, batch_size: int = 4) -> Dict[str, Any]:
     project = await _get_project(project_id)
     if project.status == "cancelled":
         return {
@@ -538,7 +538,7 @@ async def _step_generate_images_impl(project_id: str, batch_size: int = 2) -> Di
 
     if pending:
         await _update_fields(project_id, status="generating_images")
-        sem = asyncio.Semaphore(3)
+        sem = asyncio.Semaphore(4)
 
         # First pass: resolve already-cached chorus duplicates and select up to `limit` unique scenes
         for sc in pending:
@@ -855,6 +855,7 @@ async def health():
         "ffmpeg": get_ffmpeg_bin(),
         "storage_mode": "vercel-blob" if storage.is_blob_enabled() else "local",
         "db_mode": store.mode(),
+        "ephemeral_storage": bool(os.environ.get("VERCEL")) and store.mode() == "local-json",
         "keys": providers.keys_present(),
         "encryption_secret_configured": auth_vault.has_explicit_secret(),
     }
@@ -1378,7 +1379,7 @@ async def step_transcribe(project_id: str, request: Request):
 
 
 @api_router.post("/projects/{project_id}/steps/generate-images")
-async def step_generate_images(project_id: str, request: Request, batch_size: int = 2):
+async def step_generate_images(project_id: str, request: Request, batch_size: int = 4):
     project = await _get_project(project_id)
     _assert_project_access(project, request)
     try:

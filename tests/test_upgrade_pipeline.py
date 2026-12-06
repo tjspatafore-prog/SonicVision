@@ -293,3 +293,77 @@ def test_step_generate_images_batches_and_surfaces_errors(tmp_path, monkeypatch)
     # Cleanup
     assert client.delete(f"/api/projects/{pid}").status_code == 200
 
+
+def test_project_store_vercel_blob_mode(tmp_path, monkeypatch):
+    """Verify vercel-blob DB mode persists projects & settings across separate store instances."""
+    import asyncio
+    import copy
+    import db as db_mod
+    import storage
+
+    monkeypatch.setenv("SONICVISION_SCRATCH_DIR", str(tmp_path))
+    monkeypatch.setenv("BLOB_READ_WRITE_TOKEN", "vercel_blob_rw_test_token")
+    monkeypatch.delenv("MONGODB_URI", raising=False)
+    monkeypatch.delenv("MONGO_URL", raising=False)
+
+    fake_blob_store = {}
+
+    async def fake_put_json(pathname, payload):
+        fake_blob_store[pathname.lstrip("/")] = copy.deepcopy(payload)
+        return f"https://blob.example/{pathname.lstrip('/')}"
+
+    async def fake_get_json(pathname):
+        val = fake_blob_store.get(pathname.lstrip("/"))
+        return copy.deepcopy(val) if val is not None else None
+
+    async def fake_list_json(prefix, limit=200):
+        pref = prefix.lstrip("/")
+        return [
+            copy.deepcopy(v)
+            for k, v in fake_blob_store.items()
+            if k.startswith(pref)
+        ][:limit]
+
+    async def fake_delete_pathname(pathname):
+        fake_blob_store.pop(pathname.lstrip("/"), None)
+
+    monkeypatch.setattr(storage, "blob_put_json", fake_put_json)
+    monkeypatch.setattr(storage, "blob_get_json", fake_get_json)
+    monkeypatch.setattr(storage, "blob_list_json", fake_list_json)
+    monkeypatch.setattr(storage, "blob_delete_pathname", fake_delete_pathname)
+
+    store_container_a = db_mod.ProjectStore()
+    store_container_b = db_mod.ProjectStore()
+    assert store_container_a.mode() == "vercel-blob"
+    assert store_container_b.mode() == "vercel-blob"
+
+    async def _run():
+        await store_container_a.save({
+            "id": "proj-1",
+            "name": "Cross-Instance Track",
+            "status": "generating_images",
+            "created_at": "2026-12-06T00:00:00Z",
+        })
+        loaded = await store_container_b.get("proj-1")
+        assert loaded is not None
+        assert loaded["name"] == "Cross-Instance Track"
+        assert await store_container_b.status_only("proj-1") == "generating_images"
+
+        await store_container_b.update_fields("proj-1", status="rendering", progress=85)
+        updated = await store_container_a.get("proj-1")
+        assert updated["status"] == "rendering"
+        assert updated["progress"] == 85
+
+        listed = await store_container_b.list()
+        assert len(listed) == 1 and listed[0]["id"] == "proj-1"
+
+        await store_container_a.save_settings({"encrypted_keys": {"google": "cipher"}, "key_hints": {"google": "AIza••••1234"}})
+        settings_b = await store_container_b.get_settings()
+        assert settings_b["encrypted_keys"]["google"] == "cipher"
+
+        await store_container_b.delete("proj-1")
+        assert await store_container_a.get("proj-1") is None
+
+    asyncio.run(_run())
+
+

@@ -10,17 +10,21 @@ in <= 3 MB slices before assembly.
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import mimetypes
 import os
 import shutil
+import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 
 ROOT_DIR = Path(__file__).parent
 _BLOB_BASE = "https://blob.vercel-storage.com"
 _API_VERSION = "7"
+_blob_url_cache: Dict[str, str] = {}
 
 
 def is_blob_enabled() -> bool:
@@ -55,11 +59,17 @@ def _guess_mime(filename: str, fallback: str = "application/octet-stream") -> st
     return mime or fallback
 
 
-async def _blob_put(pathname: str, data: bytes, content_type: Optional[str] = None) -> str:
+async def _blob_put(
+    pathname: str,
+    data: bytes,
+    content_type: Optional[str] = None,
+    cache_control_max_age: Optional[int] = None,
+) -> str:
     token = _blob_token()
     if not token:
         raise RuntimeError("BLOB_READ_WRITE_TOKEN is not configured")
-    ct = content_type or _guess_mime(pathname)
+    key = pathname.lstrip("/")
+    ct = content_type or _guess_mime(key)
     headers = {
         "authorization": f"Bearer {token}",
         "x-api-version": _API_VERSION,
@@ -67,16 +77,20 @@ async def _blob_put(pathname: str, data: bytes, content_type: Optional[str] = No
         "x-add-random-suffix": "0",
         "x-allow-overwrite": "1",
     }
+    if cache_control_max_age is not None:
+        headers["x-cache-control-max-age"] = str(int(cache_control_max_age))
     async with httpx.AsyncClient(timeout=180) as client:
         resp = await client.put(
-            f"{_BLOB_BASE}/{pathname.lstrip('/')}",
+            f"{_BLOB_BASE}/{key}",
             headers=headers,
             content=data,
         )
         if resp.status_code >= 400:
             raise RuntimeError(f"Vercel Blob upload failed ({resp.status_code}): {resp.text[:300]}")
         payload = resp.json()
-        return str(payload["url"])
+        url = str(payload["url"])
+        _blob_url_cache[key] = url
+        return url
 
 
 async def _blob_download(url: str, dest: Path) -> Path:
@@ -229,3 +243,101 @@ async def cleanup_upload_chunks(upload_id: str, blob_urls: Optional[list[str]] =
         shutil.rmtree(up_dir, ignore_errors=True)
     if blob_urls and is_blob_enabled():
         await _blob_delete(blob_urls)
+
+
+# ---------- JSON State Persistence via Vercel Blob ----------
+async def blob_list(prefix: str, limit: int = 1000) -> List[Dict[str, Any]]:
+    token = _blob_token()
+    if not token:
+        return []
+    headers = {
+        "authorization": f"Bearer {token}",
+        "x-api-version": _API_VERSION,
+    }
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.get(
+            _BLOB_BASE,
+            headers=headers,
+            params={"prefix": prefix.lstrip("/"), "limit": limit},
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Vercel Blob list failed ({resp.status_code}): {resp.text[:300]}")
+        return list(resp.json().get("blobs") or [])
+
+
+async def blob_put_json(pathname: str, payload: Any) -> str:
+    raw = json.dumps(payload).encode("utf-8")
+    return await _blob_put(
+        pathname,
+        raw,
+        content_type="application/json",
+        cache_control_max_age=0,
+    )
+
+
+async def _find_blob_url(pathname: str) -> Optional[str]:
+    key = pathname.lstrip("/")
+    cached = _blob_url_cache.get(key)
+    if cached:
+        return cached
+    blobs = await blob_list(prefix=key, limit=10)
+    for b in blobs:
+        if b.get("pathname") == key and b.get("url"):
+            url = str(b["url"])
+            _blob_url_cache[key] = url
+            return url
+    return None
+
+
+async def blob_get_json(pathname: str) -> Optional[Any]:
+    key = pathname.lstrip("/")
+    url = await _find_blob_url(key)
+    if not url:
+        return None
+    sep = "&" if "?" in url else "?"
+    bust = f"{url}{sep}_={int(time.time() * 1000)}"
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+        resp = await client.get(bust, headers={"Cache-Control": "no-cache"})
+        if resp.status_code == 404:
+            _blob_url_cache.pop(key, None)
+            return None
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def blob_list_json(prefix: str, limit: int = 200) -> List[Any]:
+    blobs = await blob_list(prefix=prefix, limit=limit)
+    if not blobs:
+        return []
+    sem = asyncio.Semaphore(10)
+
+    async def _fetch(blob: Dict[str, Any]) -> Optional[Any]:
+        url = blob.get("url")
+        pn = blob.get("pathname")
+        if pn and url:
+            _blob_url_cache[str(pn)] = str(url)
+        if not url:
+            return None
+        sep = "&" if "?" in str(url) else "?"
+        bust = f"{url}{sep}_={int(time.time() * 1000)}"
+        async with sem:
+            try:
+                async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+                    resp = await client.get(bust, headers={"Cache-Control": "no-cache"})
+                    if resp.status_code == 404:
+                        return None
+                    resp.raise_for_status()
+                    return resp.json()
+            except Exception:
+                return None
+
+    results = await asyncio.gather(*(_fetch(b) for b in blobs))
+    return [r for r in results if r is not None]
+
+
+async def blob_delete_pathname(pathname: str) -> None:
+    key = pathname.lstrip("/")
+    url = await _find_blob_url(key)
+    _blob_url_cache.pop(key, None)
+    if url:
+        await _blob_delete([url])

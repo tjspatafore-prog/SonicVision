@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import {
   getProject,
+  getHealth,
   fileUrl,
+  projectFileUrl,
   audioUrl,
   regenerateScene,
   updateOverlay,
@@ -63,12 +65,15 @@ export default function Editor() {
   const [baking, setBaking] = useState(false);
   const [pipelineError, setPipelineError] = useState(null);
   const [pipelinePaused, setPipelinePaused] = useState(false);
+  const [ephemeralStorage, setEphemeralStorage] = useState(false);
+  const [dismissedStorageNote, setDismissedStorageNote] = useState(false);
 
   const videoRef = useRef(null);
   const waveformRef = useRef(null);
   const overlaySaveTimer = useRef(null);
   const pipelineRunningRef = useRef(false);
   const cancelledRef = useRef(false);
+  const ephemeralRef = useRef(false);
 
   const fetchProject = useCallback(async () => {
     try {
@@ -88,6 +93,13 @@ export default function Editor() {
   useEffect(() => {
     cancelledRef.current = false;
     fetchProject();
+    getHealth()
+      .then((h) => {
+        const eph = Boolean(h?.ephemeral_storage);
+        ephemeralRef.current = eph;
+        setEphemeralStorage(eph);
+      })
+      .catch(() => {});
     return () => {
       cancelledRef.current = true;
     };
@@ -104,31 +116,41 @@ export default function Editor() {
       setPipelineError(null);
       setPipelinePaused(false);
       let cur = initialProj;
+
+      const retryDelays = [700, 1200, 1800, 2500, 3500];
+      const runWithRetry = async (fn) => {
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            const out = await fn();
+            if (attempt > 0) setPipelineError(null);
+            return out;
+          } catch (err) {
+            const httpStatus = err?.response?.status;
+            const isRetryable = !httpStatus || httpStatus === 404 || httpStatus >= 502;
+            if (isRetryable && attempt < retryDelays.length && !cancelledRef.current) {
+              setPipelineError(
+                `Reconnecting to worker instance… (retry ${attempt + 1}/${retryDelays.length})`,
+              );
+              await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+              continue;
+            }
+            throw err;
+          }
+        }
+      };
+
       try {
         if (cur.status === "created" || cur.status === "transcribing") {
           setProject((prev) => (prev ? { ...prev, status: "transcribing", progress: Math.max(prev.progress || 0, 5) } : prev));
-          cur = await runStepTranscribe(id);
+          cur = await runWithRetry(() => runStepTranscribe(id));
           if (cancelledRef.current) return;
           setProject(cur);
         }
 
-        let consecutiveTransientErrors = 0;
         while (cur.status === "generating_images" && !cancelledRef.current) {
-          const batchSize = (cur.images_per_scene || 1) > 1 ? 1 : 2;
-          let res;
-          try {
-            res = await runStepGenerateImages(id, batchSize);
-            consecutiveTransientErrors = 0;
-          } catch (stepErr) {
-            const httpStatus = stepErr?.response?.status;
-            const isTransient = !httpStatus || httpStatus >= 502;
-            if (isTransient && consecutiveTransientErrors < 2 && !cancelledRef.current) {
-              consecutiveTransientErrors += 1;
-              await new Promise((r) => setTimeout(r, 2000));
-              continue;
-            }
-            throw stepErr;
-          }
+          const perScene = cur.images_per_scene || 1;
+          const batchSize = perScene === 1 ? 4 : perScene === 2 ? 2 : 1;
+          const res = await runWithRetry(() => runStepGenerateImages(id, batchSize));
           if (cancelledRef.current) return;
           cur = res.project;
           setProject(cur);
@@ -141,14 +163,18 @@ export default function Editor() {
         }
 
         if (cur.status === "rendering" && !cancelledRef.current) {
-          cur = await runStepRender(id);
+          cur = await runWithRetry(() => runStepRender(id));
           if (cancelledRef.current) return;
           setProject(cur);
           toast.success("Your music video is ready!");
         }
       } catch (e) {
         if (!cancelledRef.current) {
-          const msg = e.response?.data?.detail || e.message || "Pipeline step failed";
+          const httpStatus = e?.response?.status;
+          const msg =
+            httpStatus === 404 && ephemeralRef.current
+              ? "Project not found on this Vercel instance (temporary storage mode). Connect Vercel Blob in your Vercel Storage tab so projects & artwork persist across all instances, or click Resume to retry."
+              : e.response?.data?.detail || e.message || "Pipeline step failed";
           setPipelineError(msg);
           setPipelinePaused(true);
           toast.error(msg);
@@ -282,7 +308,7 @@ export default function Editor() {
   const styleMeta = presetByKey(project.style);
   const previewScene = project.scenes[activeIdx];
   const previewImage = previewScene?.image_filename
-    ? fileUrl(project.id, previewScene.image_filename)
+    ? projectFileUrl(project, previewScene.image_filename)
     : null;
   const failedSceneCount = project.scenes.filter((s) => s.image_status === "failed").length;
 
@@ -563,6 +589,25 @@ export default function Editor() {
         </div>
       </div>
 
+      {isProcessing && ephemeralStorage && !dismissedStorageNote && (
+        <div
+          className="mb-4 px-4 py-2.5 border border-amber-800/60 bg-amber-950/25 rounded text-amber-200 text-xs flex items-center justify-between gap-3"
+          data-testid="ephemeral-storage-banner"
+        >
+          <span>
+            Running in temporary Vercel instance storage. Connect <strong>Vercel Blob</strong> in your Vercel project Storage tab so scenes &amp; artwork persist seamlessly across all serverless workers.
+          </span>
+          <button
+            type="button"
+            onClick={() => setDismissedStorageNote(true)}
+            className="shrink-0 text-amber-300/80 hover:text-amber-100"
+            aria-label="Dismiss storage notice"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {isProcessing && (
         <div className="mb-6">
           <ProcessingStepper
@@ -772,7 +817,7 @@ export default function Editor() {
         </div>
 
         {/* Waveform with scene markers */}
-        {project.audio_filename && project.scenes.length > 0 && (
+        {!isProcessing && project.audio_filename && project.scenes.length > 0 && (
           <div className="lg:col-span-12">
             <span className="label-tracking block mb-2">Waveform &amp; scene markers</span>
             <Waveform
@@ -812,7 +857,7 @@ export default function Editor() {
                     scene={scene}
                     imgUrl={
                       scene.image_filename
-                        ? fileUrl(project.id, scene.image_filename)
+                        ? projectFileUrl(project, scene.image_filename)
                         : null
                     }
                     onRegenerate={handleRegenerate}

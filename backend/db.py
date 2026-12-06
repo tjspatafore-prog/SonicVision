@@ -42,13 +42,36 @@ class ProjectStore:
     def mode(self) -> str:
         if _mongo_uri():
             return "mongodb"
+        if storage.is_blob_enabled():
+            return "vercel-blob"
         return "local-json"
+
+    def _use_blob(self) -> bool:
+        return not _mongo_uri() and storage.is_blob_enabled()
+
+    @staticmethod
+    def _blob_project_key(project_id: str) -> str:
+        return f"_db/projects/{project_id}.json"
+
+    @staticmethod
+    def _blob_upload_key(upload_id: str) -> str:
+        return f"_db/uploads/{upload_id}.json"
+
+    @staticmethod
+    def _blob_user_key(user_id: str) -> str:
+        return f"_db/users/{user_id}.json"
+
+    @staticmethod
+    def _blob_session_key(token_hash: str) -> str:
+        return f"_db/sessions/{token_hash}.json"
+
+    _BLOB_SETTINGS_KEY = "_db/settings.json"
 
     def _ensure_client(self):
         uri = _mongo_uri()
         if not uri:
-            if os.environ.get("VERCEL"):
-                logger.warning("MONGODB_URI not configured; using ephemeral scratch JSON store")
+            if os.environ.get("VERCEL") and not storage.is_blob_enabled():
+                logger.warning("MONGODB_URI and BLOB_READ_WRITE_TOKEN not configured; using ephemeral scratch JSON store")
             return None
         if self._client is None:
             from motor.motor_asyncio import AsyncIOMotorClient
@@ -96,6 +119,8 @@ class ProjectStore:
         db = self._ensure_client()
         if db is not None:
             return await db.projects.find_one({"id": project_id}, {"_id": 0})
+        if self._use_blob():
+            return await storage.blob_get_json(self._blob_project_key(project_id))
         async with self._lock:
             return self._read_json_unlocked().get(project_id)
 
@@ -103,6 +128,9 @@ class ProjectStore:
         db = self._ensure_client()
         if db is not None:
             doc = await db.projects.find_one({"id": project_id}, {"_id": 0, "status": 1})
+            return doc.get("status") if doc else None
+        if self._use_blob():
+            doc = await storage.blob_get_json(self._blob_project_key(project_id))
             return doc.get("status") if doc else None
         async with self._lock:
             doc = self._read_json_unlocked().get(project_id)
@@ -123,6 +151,15 @@ class ProjectStore:
                 else:
                     query["$or"] = [{"user_id": None}, {"user_id": {"$exists": False}}]
             return await db.projects.find(query, {"_id": 0}).sort("created_at", -1).to_list(limit)
+        if self._use_blob():
+            docs = await storage.blob_list_json("_db/projects/", limit=max(limit, 200))
+            if filter_by_user:
+                if user_id:
+                    docs = [d for d in docs if d.get("user_id") == user_id]
+                else:
+                    docs = [d for d in docs if not d.get("user_id")]
+            docs.sort(key=lambda d: d.get("created_at", ""), reverse=True)
+            return docs[:limit]
         async with self._lock:
             docs = list(self._read_json_unlocked().values())
             if filter_by_user:
@@ -142,6 +179,16 @@ class ProjectStore:
                 {"$set": {"user_id": user_id, "updated_at": now}},
             )
             return int(res.modified_count)
+        if self._use_blob():
+            docs = await storage.blob_list_json("_db/projects/", limit=200)
+            count = 0
+            for d in docs:
+                if not d.get("user_id") and d.get("id"):
+                    d["user_id"] = user_id
+                    d["updated_at"] = now
+                    await storage.blob_put_json(self._blob_project_key(d["id"]), d)
+                    count += 1
+            return count
         async with self._lock:
             docs = self._read_json_unlocked()
             count = 0
@@ -160,6 +207,9 @@ class ProjectStore:
         if db is not None:
             await db.projects.replace_one({"id": doc["id"]}, doc, upsert=True)
             return
+        if self._use_blob():
+            await storage.blob_put_json(self._blob_project_key(doc["id"]), doc)
+            return
         async with self._lock:
             docs = self._read_json_unlocked()
             docs[doc["id"]] = doc
@@ -170,6 +220,13 @@ class ProjectStore:
         db = self._ensure_client()
         if db is not None:
             await db.projects.update_one({"id": project_id}, {"$set": fields})
+            return
+        if self._use_blob():
+            async with self._lock:
+                doc = await storage.blob_get_json(self._blob_project_key(project_id))
+                if doc is not None:
+                    doc.update(fields)
+                    await storage.blob_put_json(self._blob_project_key(project_id), doc)
             return
         async with self._lock:
             docs = self._read_json_unlocked()
@@ -182,6 +239,9 @@ class ProjectStore:
         if db is not None:
             await db.projects.delete_one({"id": project_id})
             return
+        if self._use_blob():
+            await storage.blob_delete_pathname(self._blob_project_key(project_id))
+            return
         async with self._lock:
             docs = self._read_json_unlocked()
             if project_id in docs:
@@ -193,6 +253,9 @@ class ProjectStore:
         if db is not None:
             await db.uploads.replace_one({"id": upload_id}, meta, upsert=True)
             return
+        if self._use_blob():
+            await storage.blob_put_json(self._blob_upload_key(upload_id), meta)
+            return
         path = storage.scratch_root() / "_uploads" / f"{upload_id}.meta.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(meta), encoding="utf-8")
@@ -201,6 +264,8 @@ class ProjectStore:
         db = self._ensure_client()
         if db is not None:
             return await db.uploads.find_one({"id": upload_id}, {"_id": 0})
+        if self._use_blob():
+            return await storage.blob_get_json(self._blob_upload_key(upload_id))
         path = storage.scratch_root() / "_uploads" / f"{upload_id}.meta.json"
         if not path.exists():
             return None
@@ -214,6 +279,15 @@ class ProjectStore:
                 {"$set": {f"chunk_urls.{idx}": url}},
             )
             return
+        if self._use_blob():
+            async with self._lock:
+                meta = await storage.blob_get_json(self._blob_upload_key(upload_id)) or {
+                    "id": upload_id,
+                    "chunk_urls": {},
+                }
+                meta.setdefault("chunk_urls", {})[str(idx)] = url
+                await storage.blob_put_json(self._blob_upload_key(upload_id), meta)
+            return
         async with self._lock:
             meta = await self.get_upload_session(upload_id) or {"id": upload_id, "chunk_urls": {}}
             meta.setdefault("chunk_urls", {})[str(idx)] = url
@@ -226,6 +300,9 @@ class ProjectStore:
         if db is not None:
             await db.uploads.delete_one({"id": upload_id})
             return
+        if self._use_blob():
+            await storage.blob_delete_pathname(self._blob_upload_key(upload_id))
+            return
         path = storage.scratch_root() / "_uploads" / f"{upload_id}.meta.json"
         path.unlink(missing_ok=True)
 
@@ -234,6 +311,9 @@ class ProjectStore:
         db = self._ensure_client()
         if db is not None:
             await db.users.insert_one(dict(user_doc))
+            return
+        if self._use_blob():
+            await storage.blob_put_json(self._blob_user_key(user_doc["id"]), user_doc)
             return
         async with self._lock:
             users = self._read_map_unlocked(self._users_path())
@@ -244,6 +324,8 @@ class ProjectStore:
         db = self._ensure_client()
         if db is not None:
             return await db.users.find_one({"id": user_id}, {"_id": 0})
+        if self._use_blob():
+            return await storage.blob_get_json(self._blob_user_key(user_id))
         async with self._lock:
             return self._read_map_unlocked(self._users_path()).get(user_id)
 
@@ -252,6 +334,11 @@ class ProjectStore:
         db = self._ensure_client()
         if db is not None:
             return await db.users.find_one({"email": target}, {"_id": 0})
+        if self._use_blob():
+            for u in await storage.blob_list_json("_db/users/", limit=200):
+                if (u.get("email") or "").lower() == target:
+                    return u
+            return None
         async with self._lock:
             for u in self._read_map_unlocked(self._users_path()).values():
                 if (u.get("email") or "").lower() == target:
@@ -264,6 +351,13 @@ class ProjectStore:
         if db is not None:
             await db.users.update_one({"id": user_id}, {"$set": fields})
             return
+        if self._use_blob():
+            async with self._lock:
+                doc = await storage.blob_get_json(self._blob_user_key(user_id))
+                if doc is not None:
+                    doc.update(fields)
+                    await storage.blob_put_json(self._blob_user_key(user_id), doc)
+            return
         async with self._lock:
             users = self._read_map_unlocked(self._users_path())
             if user_id in users:
@@ -275,6 +369,9 @@ class ProjectStore:
         if db is not None:
             await db.sessions.insert_one(dict(session_doc))
             return
+        if self._use_blob():
+            await storage.blob_put_json(self._blob_session_key(session_doc["token_hash"]), session_doc)
+            return
         async with self._lock:
             sessions = self._read_map_unlocked(self._sessions_path())
             sessions[session_doc["token_hash"]] = session_doc
@@ -284,6 +381,8 @@ class ProjectStore:
         db = self._ensure_client()
         if db is not None:
             return await db.sessions.find_one({"token_hash": token_hash}, {"_id": 0})
+        if self._use_blob():
+            return await storage.blob_get_json(self._blob_session_key(token_hash))
         async with self._lock:
             return self._read_map_unlocked(self._sessions_path()).get(token_hash)
 
@@ -291,6 +390,9 @@ class ProjectStore:
         db = self._ensure_client()
         if db is not None:
             await db.sessions.delete_one({"token_hash": token_hash})
+            return
+        if self._use_blob():
+            await storage.blob_delete_pathname(self._blob_session_key(token_hash))
             return
         async with self._lock:
             sessions = self._read_map_unlocked(self._sessions_path())
@@ -303,6 +405,11 @@ class ProjectStore:
         if db is not None:
             await db.sessions.delete_many({"user_id": user_id})
             return
+        if self._use_blob():
+            for s in await storage.blob_list_json("_db/sessions/", limit=200):
+                if s.get("user_id") == user_id and s.get("token_hash"):
+                    await storage.blob_delete_pathname(self._blob_session_key(s["token_hash"]))
+            return
         async with self._lock:
             sessions = self._read_map_unlocked(self._sessions_path())
             filtered = {k: v for k, v in sessions.items() if v.get("user_id") != user_id}
@@ -314,6 +421,9 @@ class ProjectStore:
         if db is not None:
             doc = await db.settings.find_one({"id": "global"}, {"_id": 0})
             return doc or {"id": "global"}
+        if self._use_blob():
+            doc = await storage.blob_get_json(self._BLOB_SETTINGS_KEY)
+            return doc or {"id": "global"}
         async with self._lock:
             return self._read_map_unlocked(self._settings_path()) or {"id": "global"}
 
@@ -324,6 +434,9 @@ class ProjectStore:
         db = self._ensure_client()
         if db is not None:
             await db.settings.replace_one({"id": "global"}, doc, upsert=True)
+            return
+        if self._use_blob():
+            await storage.blob_put_json(self._BLOB_SETTINGS_KEY, doc)
             return
         async with self._lock:
             self._write_map_unlocked(self._settings_path(), doc)
